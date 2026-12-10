@@ -1,4 +1,4 @@
-#[path = "../src/gguf.rs"] mod gguf;
+use inkling_rs::gguf;
 use std::collections::BTreeMap;
 fn main() {
     let p = std::env::args().nth(1).unwrap_or("/Users/vignesh/Desktop/infer-engine/inkling-gguf/Inkling-2-Mini-UD-IQ1_S.gguf".into());

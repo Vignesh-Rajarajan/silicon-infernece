@@ -11,6 +11,8 @@ pub mod grids;
 pub mod iq_quants;
 pub mod k_quants;
 
+use rayon::prelude::*;
+
 use crate::gguf::GgmlType;
 
 /// Returns `(elements_per_block, bytes_per_block)` for every quantization format used by
@@ -140,6 +142,13 @@ pub fn dot_row(ty: GgmlType, row_bytes: &[u8], x: &[f32]) -> f32 {
 
 /// Matrix-vector multiply `out[r] = dot(W[r, :], x)` for a GGML-layout weight matrix of shape
 /// `(in_dim, out_dim)` where `in_dim` is the contiguous inner dimension.
+///
+/// Parallelism & determinism note:
+/// Each output row `r` is independent and computes its own `dot_row` in the exact same
+/// left-to-right block order as the single-threaded loop. Splitting across threads by output row
+/// therefore guarantees bit-identical floating-point outputs to single-threaded execution.
+/// Tiny projections (`out_dim < 64`, e.g., 32-row dynamic convs) stay serial to avoid thread-pool
+/// dispatch overhead.
 pub fn matvec(
     ty: GgmlType,
     weight_bytes: &[u8],
@@ -151,9 +160,16 @@ pub fn matvec(
     debug_assert_eq!(x.len(), in_dim);
     debug_assert_eq!(out.len(), out_dim);
     let rb = row_byte_len(ty, in_dim);
-    for r in 0..out_dim {
-        let row = &weight_bytes[r * rb..(r + 1) * rb];
-        out[r] = dot_row(ty, row, x);
+    if out_dim >= 64 {
+        out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+            let row = &weight_bytes[r * rb..(r + 1) * rb];
+            *slot = dot_row(ty, row, x);
+        });
+    } else {
+        for r in 0..out_dim {
+            let row = &weight_bytes[r * rb..(r + 1) * rb];
+            out[r] = dot_row(ty, row, x);
+        }
     }
 }
 

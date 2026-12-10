@@ -7,5 +7,7 @@
 pub mod config;
 pub mod gguf;
 pub mod mmap;
+pub mod model;
+pub mod ops;
 pub mod quant;
 pub mod tokenizer;

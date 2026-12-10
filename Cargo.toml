@@ -5,8 +5,9 @@ edition = "2021"
 description = "Custom Rust inference engine for Inkling-2-Mini (inkling2_loop) on Apple Silicon"
 
 [dependencies]
-# Milestone 1 is 100% std-only (zero external crates).
-# Next milestones will add memmap2, rayon, and Metal bindings (objc2-metal).
+# Parallelizes quantized matvec across output rows while keeping per-row dot-product
+# summation order identical to single-threaded execution (bit-exact parity check).
+rayon = "1"
 
 [profile.release]
 opt-level = 3
