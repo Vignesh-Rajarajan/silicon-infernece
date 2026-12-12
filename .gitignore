@@ -2,3 +2,5 @@
 /.venv
 .DS_Store
 golden/*.bin
+golden/ref/
+tools/dump_ref

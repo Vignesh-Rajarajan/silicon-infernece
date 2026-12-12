@@ -42,15 +42,10 @@ pub fn unit_rmsnorm_inplace(x: &mut [f32], eps: f32) {
     }
 }
 
-/// In-place L2 norm clipping with optional per-element learned scale:
-/// First multiplies by `scale` (if present), then clips L2 norm to `threshold`:
-///   `v[i] = x[i] * scale[i]`
-///   `v[i] *= min(threshold / (||v||_2 + 1e-6), 1.0)`
+/// In-place conditional L2 clipping: if `||x * scale||_2 > threshold`, rescales `x * scale`
+/// down to norm `threshold`; otherwise leaves `x * scale` unchanged (never amplifies short vectors).
 ///
-/// Why Inkling-2 does this:
-/// Without RoPE, unbounded Q/K/R norms can cause softmax saturation at long contexts.
-/// Applying the learned clip weight first and then clamping L2 norm matches `llama.cpp`'s
-/// `MUL(x, clip_w) -> L2_NORM(threshold) -> SCALE(threshold)` graph exactly.
+/// Matches `llama.cpp`'s `MIN(threshold / (||x||_2 + 1e-6), 1.0)` clipping graph for Q, K, and R.
 pub fn l2_clip_inplace(x: &mut [f32], threshold: f32, scale: Option<&[f32]>) {
     if let Some(s) = scale {
         debug_assert_eq!(x.len(), s.len());

@@ -26,9 +26,26 @@ use crate::mmap::MmapFile;
 use crate::model::kv_cache::ModelState;
 use crate::model::loop_ctrl::{apply_loop_controller, mix_cross_pass_message, AttnResBank};
 use crate::ops::attention::{attend_single_token, prepare_qkvr, AttentionParams};
-use crate::ops::moe::{moe_forward, MoeLayerWeights};
+use crate::ops::moe::{moe_forward, MoeDebug, MoeLayerWeights};
 use crate::ops::norm::rmsnorm;
 use crate::quant;
+
+/// Runtime execution options for `Inkling2Model::forward_token`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForwardOpts {
+    /// When true (or `INKLING_Q8_EMU=1`), emulates `llama.cpp` CPU's activation quantization
+    /// (`Q8_K` / `Q8_0` / `BF16` per weight type's `vec_dot_type`) and `f16` KV cache rounding.
+    pub emulate_ggml: bool,
+}
+
+impl ForwardOpts {
+    pub fn from_env() -> Self {
+        let emulate_ggml = std::env::var("INKLING_Q8_EMU")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Self { emulate_ggml }
+    }
+}
 
 /// Lightweight reference to a quantized weight matrix inside the zero-copy `MmapFile`.
 struct QuantWeight<'a> {
@@ -233,6 +250,8 @@ impl<'a> Inkling2Model<'a> {
         token_id: u32,
         state: &mut ModelState,
         compute_logits: bool,
+        opts: ForwardOpts,
+        mut tracer: Option<&mut dyn FnMut(&str, usize, &[f32])>,
     ) -> Vec<f32> {
         let d = self.cfg.embedding_length;
         let n_heads = self.cfg.head_count[0];
@@ -308,7 +327,8 @@ impl<'a> Inkling2Model<'a> {
             let vstate = &mut state.visits[visit_idx];
 
             // --- A. Depth residual mix for Attention ---
-            // Note: Global layers pack `attn_res_query` (d_model, 3) in `[K, V, Q]` order!
+            // Note: Global layers pack `attn_res_query` (d_model, 3) in `[Q, K, V]` order
+            // (verified against llama.cpp's pre-weight `norm-{il}` K/V/Q tensors).
             if phys_l == 0 {
                 h_k.copy_from_slice(&bank.blocks[0]);
                 h_v.copy_from_slice(&bank.blocks[0]);
@@ -320,28 +340,28 @@ impl<'a> Inkling2Model<'a> {
                 h_v.copy_from_slice(&h_q);
             } else {
                 let rq = layer.attn_res_query.as_ref().unwrap();
-                bank.mix(&rq[0..d], &mut h_k);
-                bank.mix(&rq[d..2 * d], &mut h_v);
-                bank.mix(&rq[2 * d..3 * d], &mut h_q);
+                bank.mix(&rq[0..d], &mut h_q);
+                bank.mix(&rq[d..2 * d], &mut h_k);
+                bank.mix(&rq[2 * d..3 * d], &mut h_v);
             }
 
             // --- B. Loop message controllers on core passes 1 & 2 ---
-            // Note: `loop_msg_query` (d_model, 4) is packed in `[K, V, Q, FFN]` order!
+            // Note: `loop_msg_query` (d_model, 4) is packed in `[Q, K, V, FFN]` order (verified vs llama.cpp).
             if pass_idx > 0 {
                 if let Some(lc) = &layer.loop_ctrl {
                     if !prev_pass_blocks.is_empty() {
                         // Slot 0: K controller
-                        mix_cross_pass_message(&lc.msg_query[0..d], &prev_pass_blocks, self.cfg.rms_norm_eps, &mut msg_buf);
+                        mix_cross_pass_message(&lc.msg_query[d..2 * d], &prev_pass_blocks, self.cfg.rms_norm_eps, &mut msg_buf);
                         apply_loop_controller(&h_k, &msg_buf, &lc.k_down, &lc.k_forget, &lc.k_gain, self.cfg.loop_gate_rank, self.cfg.rms_norm_eps, &mut ctrl_buf);
                         h_k.copy_from_slice(&ctrl_buf);
 
                         // Slot 1: V controller
-                        mix_cross_pass_message(&lc.msg_query[d..2 * d], &prev_pass_blocks, self.cfg.rms_norm_eps, &mut msg_buf);
+                        mix_cross_pass_message(&lc.msg_query[2 * d..3 * d], &prev_pass_blocks, self.cfg.rms_norm_eps, &mut msg_buf);
                         apply_loop_controller(&h_v, &msg_buf, &lc.v_down, &lc.v_forget, &lc.v_gain, self.cfg.loop_gate_rank, self.cfg.rms_norm_eps, &mut ctrl_buf);
                         h_v.copy_from_slice(&ctrl_buf);
 
                         // Slot 2: Q controller
-                        mix_cross_pass_message(&lc.msg_query[2 * d..3 * d], &prev_pass_blocks, self.cfg.rms_norm_eps, &mut msg_buf);
+                        mix_cross_pass_message(&lc.msg_query[0..d], &prev_pass_blocks, self.cfg.rms_norm_eps, &mut msg_buf);
                         apply_loop_controller(&h_q, &msg_buf, &lc.q_down, &lc.q_forget, &lc.q_gain, self.cfg.loop_gate_rank, self.cfg.rms_norm_eps, &mut ctrl_buf);
                         h_q.copy_from_slice(&ctrl_buf);
                     }
@@ -365,13 +385,41 @@ impl<'a> Inkling2Model<'a> {
                 rmsnorm(&mut x_v, &h_v, layer.attn_v_inp_norm.as_ref().unwrap(), self.cfg.rms_norm_eps);
             }
 
+            if let Some(ref mut cb) = tracer {
+                if visit_idx == 0 {
+                    cb("embd_normed", 0, &bank.blocks[0]);
+                }
+                if !layer.is_local {
+                    // Pre-weight RMS-normed inputs; llama.cpp names these `norm-{il}` (K),
+                    // `norm-{il}__1` (V), `norm-{il}__2` (Q) on global layers.
+                    let eps = self.cfg.rms_norm_eps;
+                    let unit = |h: &[f32]| -> Vec<f32> {
+                        let ms = h.iter().map(|v| v * v).sum::<f32>() / h.len() as f32;
+                        let inv = 1.0 / (ms + eps).sqrt();
+                        h.iter().map(|v| v * inv).collect()
+                    };
+                    cb("k_inp_unit", visit_idx, &unit(&h_k));
+                    cb("v_inp_unit", visit_idx, &unit(&h_v));
+                    cb("q_inp_unit", visit_idx, &unit(&h_q));
+                }
+                cb("x_k", visit_idx, &x_k);
+                cb("x_v", visit_idx, &x_v);
+                cb("attn_norm", visit_idx, &x_q);
+            }
+
             // --- D. Q, K, V, Rel, Gate, Sink projections ---
-            quant::matvec(layer.attn_q.ty, layer.attn_q.bytes, d, q_dim, &x_q, &mut q);
-            quant::matvec(layer.attn_k.ty, layer.attn_k.bytes, d, kv_dim, &x_k, &mut k_raw);
-            quant::matvec(layer.attn_v.ty, layer.attn_v.bytes, d, kv_dim, &x_v, &mut v_raw);
-            quant::matvec(layer.attn_rel.ty, layer.attn_rel.bytes, d, rel_dim, &x_q, &mut r);
-            quant::matvec(layer.attn_gate.ty, layer.attn_gate.bytes, d, q_dim, &x_q, &mut gate);
-            quant::matvec(layer.attn_sink.ty, layer.attn_sink.bytes, d, n_heads, &x_q, &mut sink);
+            let emu = opts.emulate_ggml;
+            quant::matvec_with_emu(layer.attn_q.ty, layer.attn_q.bytes, d, q_dim, &x_q, &mut q, emu);
+            quant::matvec_with_emu(layer.attn_k.ty, layer.attn_k.bytes, d, kv_dim, &x_k, &mut k_raw, emu);
+            quant::matvec_with_emu(layer.attn_v.ty, layer.attn_v.bytes, d, kv_dim, &x_v, &mut v_raw, emu);
+            quant::matvec_with_emu(layer.attn_rel.ty, layer.attn_rel.bytes, d, rel_dim, &x_q, &mut r, emu);
+            quant::matvec_with_emu(layer.attn_gate.ty, layer.attn_gate.bytes, d, q_dim, &x_q, &mut gate, emu);
+            quant::matvec_with_emu(layer.attn_sink.ty, layer.attn_sink.bytes, d, n_heads, &x_q, &mut sink, emu);
+            if let Some(ref mut cb) = tracer {
+                cb("k_raw", visit_idx, &k_raw);
+                cb("v_raw", visit_idx, &v_raw);
+                cb("sink", visit_idx, &sink);
+            }
 
             // Causal 4-tap short convolutions on K and V
             if layer.is_local {
@@ -380,19 +428,18 @@ impl<'a> Inkling2Model<'a> {
             } else {
                 let kp = layer.attn_k_conv_proj.as_ref().unwrap();
                 let vp = layer.attn_v_conv_proj.as_ref().unwrap();
-                quant::matvec(kp.ty, kp.bytes, d, dyn_k.len(), &x_k, &mut dyn_k);
-                quant::matvec(vp.ty, vp.bytes, d, dyn_v.len(), &x_v, &mut dyn_v);
+                quant::matvec_with_emu(kp.ty, kp.bytes, d, dyn_k.len(), &x_k, &mut dyn_k, emu);
+                quant::matvec_with_emu(vp.ty, vp.bytes, d, dyn_v.len(), &x_v, &mut dyn_v, emu);
+                if let Some(ref mut cb) = tracer {
+                    cb("dyn_k", visit_idx, &dyn_k);
+                    cb("dyn_v", visit_idx, &dyn_v);
+                }
                 vstate.k_sconv.step_dynamic(&k_raw, &layer.attn_k_conv, &dyn_k, n_kv, head_dim, &mut k);
                 vstate.v_sconv.step_dynamic(&v_raw, &layer.attn_v_conv, &dyn_v, n_kv, head_dim, &mut v);
             }
-
-            let trace = std::env::var_os("INKLING_TRACE").is_some() && state.pos == 0;
-            if trace && visit_idx == 0 {
-                eprintln!("[TRACE L0] embd_normed[0..3] = {:.4?}", &bank.blocks[0][..3]);
-                eprintln!("[TRACE L0] x_q (attn_norm)[0..3] = {:.4?}", &x_q[..3]);
-                eprintln!("[TRACE L0] k_raw[0..3] = {:.4?}", &k_raw[..3]);
-                eprintln!("[TRACE L0] k_sconv[0..3] = {:.4?}", &k[..3]);
-                eprintln!("[TRACE L0] v_sconv[0..3] = {:.4?}", &v[..3]);
+            if let Some(ref mut cb) = tracer {
+                cb("k_sconv", visit_idx, &k);
+                cb("v_sconv", visit_idx, &v);
             }
 
             // --- E. L2 clip Q/K/R, unit-norm V, append KV cache, and attend ---
@@ -417,33 +464,54 @@ impl<'a> Inkling2Model<'a> {
             };
 
             prepare_qkvr(&mut q, &mut k, &mut v, &mut r, &attn_params);
-            if trace && visit_idx == 0 {
-                eprintln!("[TRACE L0] Qcur[0..3] = {:.4?}", &q[..3]);
-                eprintln!("[TRACE L0] Kcur[0..3] = {:.4?}", &k[..3]);
-                eprintln!("[TRACE L0] Vcur[0..3] = {:.4?}", &v[..3]);
-                eprintln!("[TRACE L0] Rcur[0..3] = {:.4?}", &r[..3]);
+            if let Some(ref mut cb) = tracer {
+                cb("Qcur", visit_idx, &q);
+                cb("Kcur", visit_idx, &k);
+                cb("Vcur", visit_idx, &v);
+                cb("Rcur", visit_idx, &r);
+            }
+
+            // KV f16 emulation: round K and V through IEEE f16 before storing, matching llama.cpp's default KV cache.
+            if emu {
+                for val in k.iter_mut() {
+                    *val = quant::fp4::f16_to_f32(quant::fp4::f32_to_f16(*val));
+                }
+                for val in v.iter_mut() {
+                    *val = quant::fp4::f16_to_f32(quant::fp4::f32_to_f16(*val));
+                }
             }
             vstate.append_kv(&k, &v);
 
             attend_single_token(
                 &q,
                 &r,
-                &gate,
                 &vstate.k_cache,
                 &vstate.v_cache,
                 vstate.seq_len,
                 &attn_params,
                 &mut attn_out_heads,
             );
+            if let Some(ref mut cb) = tracer {
+                cb("attn_out_heads", visit_idx, &attn_out_heads);
+            }
+            // Sigmoid output gate, applied after tracing so `attn_out_heads` matches llama.cpp's
+            // pre-gate `kqv_out-{il}`.
+            for (o, g) in attn_out_heads.iter_mut().zip(gate.iter()) {
+                *o *= 1.0 / (1.0 + (-*g).exp());
+            }
 
-            quant::matvec(
+            quant::matvec_with_emu(
                 layer.attn_output.ty,
                 layer.attn_output.bytes,
                 q_dim,
                 d,
                 &attn_out_heads,
                 &mut attn_proj,
+                emu,
             );
+            if let Some(ref mut cb) = tracer {
+                cb("attn_proj", visit_idx, &attn_proj);
+            }
 
             // --- F. Post-attention short conv -> block boundary check -> update depth residual bank ---
             // At physical block boundaries (layers 6, 12, 18), `attn_res_query` above attended over
@@ -458,11 +526,9 @@ impl<'a> Inkling2Model<'a> {
             }
             vstate.attn_post_conv.step_static(&attn_proj, &layer.attn_post_conv, &mut attn_conv_out);
             bank.add_update(&attn_conv_out);
-
-            if trace && visit_idx == 0 {
-                eprintln!("[TRACE L0] attn_out_heads(gated)[0..3] = {:.4?}", &attn_out_heads[..3]);
-                eprintln!("[TRACE L0] attn_proj[0..3] = {:.4?}", &attn_proj[..3]);
-                eprintln!("[TRACE L0] ffn_inp-0[0..3] = {:.4?}", &attn_conv_out[..3]);
+            if let Some(ref mut cb) = tracer {
+                // `llama.cpp` names the post-`attn_post_conv` residual delta `attn_out-{il}`.
+                cb("attn_out", visit_idx, &attn_conv_out);
             }
 
             // --- G. Depth residual mix + loop controller + sparse MoE ---
@@ -479,6 +545,14 @@ impl<'a> Inkling2Model<'a> {
             }
 
             rmsnorm(&mut x_ffn, &h_ffn, &layer.ffn_norm, self.cfg.rms_norm_eps);
+            if let Some(ref mut cb) = tracer {
+                cb("ffn_norm", visit_idx, &x_ffn);
+                // Pre-weight RMS-normed FFN input; llama.cpp: `norm-{il}__1` (local) / `norm-{il}__3` (global).
+                let ms = h_ffn.iter().map(|v| v * v).sum::<f32>() / d as f32;
+                let inv = 1.0 / (ms + self.cfg.rms_norm_eps).sqrt();
+                let unit: Vec<f32> = h_ffn.iter().map(|v| v * inv).collect();
+                cb(if layer.is_local { "ffn_inp_unit_local" } else { "ffn_inp_unit_global" }, visit_idx, &unit);
+            }
 
             let moe_w = MoeLayerWeights {
                 router_w: &layer.ffn_gate_inp,
@@ -490,6 +564,20 @@ impl<'a> Inkling2Model<'a> {
                 down_bytes: layer.ffn_down_exps.bytes,
                 down_scale: layer.ffn_down_scale.as_deref(),
             };
+            if let Some(ref mut cb) = tracer {
+                // Router logits and biased selection scores (llama.cpp: `ffn_moe_logits`, `ffn_moe_probs_biased`).
+                let n_exp = self.cfg.expert_count;
+                let mut logits = vec![0.0f32; n_exp];
+                let mut sel = vec![0.0f32; n_exp];
+                for e in 0..n_exp {
+                    let w = &layer.ffn_gate_inp[e * d..(e + 1) * d];
+                    logits[e] = w.iter().zip(x_ffn.iter()).map(|(a, b)| a * b).sum();
+                    sel[e] = 1.0 / (1.0 + (-logits[e]).exp()) + layer.exp_probs_b[e];
+                }
+                cb("ffn_moe_logits", visit_idx, &logits);
+                cb("ffn_moe_probs_biased", visit_idx, &sel);
+            }
+            let mut moe_dbg = MoeDebug::default();
             let chosen = moe_forward(
                 &x_ffn,
                 &moe_w,
@@ -499,33 +587,25 @@ impl<'a> Inkling2Model<'a> {
                 self.cfg.expert_weights_scale,
                 self.cfg.situ_beta,
                 self.cfg.situ_linear_beta,
+                emu,
                 &mut moe_out,
+                if tracer.is_some() { Some(&mut moe_dbg) } else { None },
             );
+            if let Some(ref mut cb) = tracer {
+                let ids: Vec<f32> = chosen.iter().map(|&e| e as f32).collect();
+                cb("ffn_moe_topk", visit_idx, &ids);
+                cb("ffn_moe_gate_up", visit_idx, &moe_dbg.gate_up);
+                cb("ffn_moe_situ", visit_idx, &moe_dbg.situ);
+                cb("ffn_moe_down", visit_idx, &moe_dbg.down);
+                cb("ffn_moe_weights_scaled", visit_idx, &moe_dbg.weights_scaled);
+                cb("ffn_moe_out", visit_idx, &moe_out);
+            }
 
             vstate.ffn_post_conv.step_static(&moe_out, &layer.ffn_post_conv, &mut ffn_conv_out);
             bank.add_update(&ffn_conv_out);
-
-            if trace {
-                let rms = (bank.partial.as_ref().unwrap().iter().map(|v| v * v).sum::<f32>() / d as f32).sqrt();
-                if !rms.is_finite() || rms > 1e3 {
-                    eprintln!("[WARN v={visit_idx:2} L={phys_l:2} p={pass_idx}] residual RMS exploded: {rms:.2}");
-                }
-            }
-            if trace && visit_idx == 0 {
-                eprintln!("[TRACE L0] h_ffn[0..3] = {:.4?}", &h_ffn[..3]);
-                eprintln!("[TRACE L0] x_ffn(ffn_norm)[0..3] = {:.4?}", &x_ffn[..3]);
-                eprintln!("[TRACE L0] moe_topk = {:?}", chosen);
-                eprintln!("[TRACE L0] moe_out[0..3] = {:.4?}", &moe_out[..3]);
-                eprintln!("[TRACE L0] ffn_out-0[0..3] = {:.4?}", &ffn_conv_out[..3]);
-            }
-            if trace && matches!(visit_idx, 0 | 1 | 5 | 6 | 11 | 12 | 17 | 18 | 29 | 30 | 41 | 42 | 47) {
-                eprintln!(
-                    "[TRACE v={:2} L={:2} p={}] l_out[0..3] = {:.4?}",
-                    visit_idx,
-                    phys_l,
-                    pass_idx,
-                    &bank.partial.as_ref().unwrap()[..3]
-                );
+            if let Some(ref mut cb) = tracer {
+                cb("ffn_out", visit_idx, &ffn_conv_out);
+                cb("l_out", visit_idx, bank.partial.as_ref().unwrap());
             }
 
             // Save the prelude bank right after layer 5 finishes so passes 1 & 2 can restore it.
@@ -548,13 +628,14 @@ impl<'a> Inkling2Model<'a> {
 
         let vocab = self.cfg.vocab_size_unpadded;
         let mut logits = vec![0.0f32; vocab];
-        quant::matvec(
+        quant::matvec_with_emu(
             self.output_weight.ty,
             self.output_weight.bytes,
             d,
             vocab,
             &x_final,
             &mut logits,
+            opts.emulate_ggml,
         );
 
         let cap = self.cfg.final_logit_softcapping;

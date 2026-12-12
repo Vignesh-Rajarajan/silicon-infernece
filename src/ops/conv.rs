@@ -70,7 +70,7 @@ impl ShortConvState {
     /// on global layers 5, 11, 17, 23).
     ///
     /// - `static_w`: `(4, 1024)` per-channel static taps (`0` = oldest `t-3`, `3` = current `t`).
-    /// - `dyn_w`: `(4 * n_kv_heads = 32,)` input-dependent taps laid out as `[lag * n_kv_heads + h]`
+    /// - `dyn_w`: `(4, n_kv_heads)` = `(4, 8)` input-dependent taps laid out as `[h * k + lag]`
     ///   where `lag = 0` is current token (`t`), `lag = 1` is `t - 1`, ..., `lag = 3` is `t - 3`.
     /// - Output is `(x + static_conv + dyn_conv) / sqrt(2 * k + 1)` (= `/ 3.0` for `k = 4`).
     pub fn step_dynamic(
@@ -88,8 +88,9 @@ impl ShortConvState {
         let inv_scale = 1.0 / ((2 * k + 1) as f32).sqrt();
 
         for h in 0..n_kv_heads {
-            // Dynamic weights are indexed by lag from current token: lag=0 -> current, lag=3 -> oldest.
-            let dw_cur = dyn_w[h];
+            // Dynamic weights are laid out as `{k, n_kv_heads}`: for head `h`, `[h * k + lag]`
+            // where `lag = 0` is current token (`t`) and `lag = 3` is oldest (`t - 3`).
+            let dw_cur = dyn_w[h * k];
             for d in 0..head_dim {
                 let c = h * head_dim + d;
                 let sw = &static_w[c * k..(c + 1) * k];
@@ -97,7 +98,7 @@ impl ShortConvState {
                 for t in 0..hist_slots {
                     // `t = 0` is oldest (`lag = k - 1 = 3`); `t = hist_slots - 1` is `t - 1` (`lag = 1`).
                     let lag = hist_slots - t;
-                    let dw_t = dyn_w[lag * n_kv_heads + h];
+                    let dw_t = dyn_w[h * k + lag];
                     acc += (sw[t] + dw_t) * self.history[t * c_dim + c];
                 }
                 out[c] = (x[c] + acc) * inv_scale;

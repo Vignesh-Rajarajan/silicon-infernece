@@ -5,7 +5,7 @@ use std::time::Instant;
 use inkling_rs::config::Inkling2Config;
 use inkling_rs::gguf::GgufFile;
 use inkling_rs::mmap::MmapFile;
-use inkling_rs::model::inkling::Inkling2Model;
+use inkling_rs::model::inkling::{ForwardOpts, Inkling2Model};
 use inkling_rs::model::kv_cache::ModelState;
 use inkling_rs::ops::norm::softmax_inplace;
 use inkling_rs::tokenizer::Tokenizer;
@@ -19,10 +19,15 @@ fn main() {
         .get(1)
         .map(String::as_str)
         .unwrap_or("The capital of France is");
+    let env_model = env::var("INKLING_MODEL").ok();
     let path = args
         .get(2)
         .map(String::as_str)
+        .or(env_model.as_deref())
         .unwrap_or(DEFAULT_MODEL_PATH);
+
+    let opts = ForwardOpts::from_env();
+    let trace_enabled = env::var_os("INKLING_TRACE").is_some();
 
     let t0 = Instant::now();
     let gguf = GgufFile::open(path, true).unwrap_or_else(|e| {
@@ -37,10 +42,11 @@ fn main() {
 
     println!("=== inkling-rs :: Milestone 4 (CPU Reference Forward Pass) ===");
     println!(
-        "Loaded {} (24 layers -> {} visits) in {:.2} ms",
+        "Loaded {} (24 layers -> {} visits) in {:.2} ms (ggml_emu={})",
         cfg.name,
         cfg.total_visits(),
-        load_ms
+        load_ms,
+        opts.emulate_ggml
     );
 
     let ids = tok.encode(prompt);
@@ -54,7 +60,22 @@ fn main() {
     for (idx, &tid) in ids.iter().enumerate() {
         let is_last = idx + 1 == ids.len();
         let t_tok = Instant::now();
-        logits = model.forward_token(tid, &mut state, is_last);
+        let mut trace_cb = |name: &str, visit: usize, data: &[f32]| {
+            if idx == 0
+                && (visit == 0
+                    || (name == "l_out"
+                        && matches!(visit, 0 | 1 | 5 | 6 | 11 | 12 | 17 | 18 | 29 | 30 | 41 | 42 | 47)))
+            {
+                let preview_len = data.len().min(3);
+                eprintln!("[TRACE v={visit:2}] {name}[0..{preview_len}] = {:.4?}", &data[..preview_len]);
+            }
+        };
+        let tracer: Option<&mut dyn FnMut(&str, usize, &[f32])> = if trace_enabled {
+            Some(&mut trace_cb)
+        } else {
+            None
+        };
+        logits = model.forward_token(tid, &mut state, is_last, opts, tracer);
         let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
         println!(
             "  step {}/{}: token {:>6} ({:?}) -> {:.1} ms",

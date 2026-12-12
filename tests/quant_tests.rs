@@ -137,3 +137,90 @@ fn test_against_python_gguf_oracle() {
 
     assert!(checked > 0, "No golden files were checked!");
 }
+
+#[test]
+fn test_f32_to_f16_and_bf16_roundtrip() {
+    use inkling_rs::quant::fp4::{f32_to_bf16, f32_to_f16};
+
+    for &v in &[0.0f32, -0.0, 1.0, -2.0, 0.5, 65504.0, 2.0f32.powi(-24), 1.25] {
+        let h = f32_to_f16(v);
+        let back = f16_to_f32(h);
+        assert_eq!(back.to_bits(), v.to_bits(), "f16 roundtrip failed for {v}");
+    }
+    assert!(f16_to_f32(f32_to_f16(100_000.0)).is_infinite());
+    assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+
+    for &v in &[0.0f32, 1.0, -1.0, 3.5] {
+        assert_eq!(bf16_to_f32(f32_to_bf16(v)), v);
+    }
+}
+
+#[test]
+fn test_act_quant_q8_0_and_q8_k() {
+    use inkling_rs::quant::act_quant::{
+        act_quant_for_weight, dequantize_q8_k, quantize_q8_0, quantize_q8_k, ActQuantKind,
+    };
+
+    // 1. Verify exact vec_dot_type table (from libggml-cpu-apple_m2_m3.so).
+    assert_eq!(act_quant_for_weight(GgmlType::F32), ActQuantKind::None);
+    assert_eq!(act_quant_for_weight(GgmlType::F16), ActQuantKind::None);
+    assert_eq!(act_quant_for_weight(GgmlType::BF16), ActQuantKind::Bf16);
+    assert_eq!(act_quant_for_weight(GgmlType::Q8_0), ActQuantKind::Q8_0);
+    assert_eq!(act_quant_for_weight(GgmlType::Q2_0), ActQuantKind::Q8_0);
+    assert_eq!(act_quant_for_weight(GgmlType::NVFP4), ActQuantKind::Q8_0);
+    assert_eq!(act_quant_for_weight(GgmlType::Q4K), ActQuantKind::Q8K);
+    assert_eq!(act_quant_for_weight(GgmlType::IQ1S), ActQuantKind::Q8K);
+
+    // 2. Verify Q8_0 roundtrip against Python gguf.quants oracle (golden/act_q8_0_oracle.bin).
+    let oracle_path = Path::new("golden/act_q8_0_oracle.bin");
+    if oracle_path.exists() {
+        let raw = fs::read(oracle_path).expect("read golden/act_q8_0_oracle.bin");
+        let floats: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(floats.len(), 512);
+        let x = &floats[..256];
+        let ref_dq80 = &floats[256..];
+
+        let q80 = quantize_q8_0(x);
+        let mut dq80 = vec![0.0f32; 256];
+        quant::dequantize_row(GgmlType::Q8_0, &q80, &mut dq80);
+        let max_err = dq80
+            .iter()
+            .zip(ref_dq80.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-6,
+            "Q8_0 activation oracle mismatch: max_err={max_err:.3e}"
+        );
+
+        // 3. Verify Q8_K quantize -> dequantize on the same random vector (exact scale, bsums, error bound).
+        let q8k = quantize_q8_k(x);
+        assert_eq!(q8k.len(), 292);
+        let mut dq8k = vec![0.0f32; 256];
+        dequantize_q8_k(&q8k, &mut dq8k);
+
+        let amax = x.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let max_q8k_err = dq8k
+            .iter()
+            .zip(x.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_q8k_err <= amax / 254.0 + 1e-5,
+            "Q8_K quantization error exceeded half-step bound: {max_q8k_err:.6}"
+        );
+
+        // Check bsums[0..16] match the 16-element sums of qs.
+        for g in 0..16 {
+            let expected: i16 = (0..16)
+                .map(|ii| (q8k[4 + g * 16 + ii] as i8) as i16)
+                .sum();
+            let off = 4 + 256 + g * 2;
+            let got = i16::from_le_bytes([q8k[off], q8k[off + 1]]);
+            assert_eq!(got, expected, "Q8_K bsums[{g}] mismatch");
+        }
+    }
+}

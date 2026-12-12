@@ -13,7 +13,7 @@
 //! 5. **Sigmoid Output Gate**: Before `attn_output`, the concatenated head outputs are multiplied
 //!    elementwise by `sigmoid(attn_gate(x))`.
 
-use crate::ops::norm::{l2_clip_inplace, sigmoid, unit_rmsnorm_inplace};
+use crate::ops::norm::{l2_clip_inplace, unit_rmsnorm_inplace};
 
 pub struct AttentionParams<'a> {
     pub n_heads: usize,
@@ -82,11 +82,11 @@ pub fn prepare_qkvr(
 
 /// Computes single-token GQA attention over cached keys `k_cache` and values `v_cache`
 /// (each containing `seq_len` entries of width `n_kv_heads * head_dim`), applying the
-/// banded relative position bias, attention sink, and sigmoid output gate.
+/// banded relative position bias and attention sink. The caller applies the
+/// sigmoid output gate (llama.cpp traces `kqv_out` before it).
 pub fn attend_single_token(
     q: &[f32],
     r: &[f32],
-    gate: &[f32],
     k_cache: &[f32],
     v_cache: &[f32],
     seq_len: usize,
@@ -164,10 +164,5 @@ pub fn attend_single_token(
             }
         }
 
-        // 5. Elementwise sigmoid output gate before `attn_output` projection.
-        let gate_h = &gate[h * p.head_dim..(h + 1) * p.head_dim];
-        for d in 0..p.head_dim {
-            out_h[d] *= sigmoid(gate_h[d]);
-        }
     }
 }

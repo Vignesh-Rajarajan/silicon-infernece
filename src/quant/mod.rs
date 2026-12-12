@@ -6,8 +6,10 @@
 //! time into a tiny stack buffer `[f32; 256]` and immediately accumulate the dot product. That
 //! keeps working memory inside L1 cache and avoids ever allocating gigabytes of f32 weight matrices.
 
+pub mod act_quant;
 pub mod fp4;
 pub mod grids;
+pub mod int_dot;
 pub mod iq_quants;
 pub mod k_quants;
 
@@ -171,6 +173,47 @@ pub fn matvec(
             out[r] = dot_row(ty, row, x);
         }
     }
+}
+
+/// Matrix-vector multiply with optional `llama.cpp` CPU activation quantization emulation.
+///
+/// When `emulate_ggml` is `true`, `x` is quantized once into `ty`'s paired `vec_dot_type`
+/// (`Q8_K`, `Q8_0`, or `BF16`) and dequantized back to `f32` before calling `matvec`.
+pub fn matvec_with_emu(
+    ty: GgmlType,
+    weight_bytes: &[u8],
+    in_dim: usize,
+    out_dim: usize,
+    x: &[f32],
+    out: &mut [f32],
+    emulate_ggml: bool,
+) {
+    if emulate_ggml {
+        // Bit-exact path: quantize `x` once exactly like ggml-cpu, then run integer kernels that
+        // reproduce ggml's NEON accumulation order (see `int_dot`).
+        if let Some(acts) = int_dot::quantize_for(ty, x) {
+            debug_assert_eq!(out.len(), out_dim);
+            let rb = row_byte_len(ty, in_dim);
+            if out_dim >= 64 {
+                out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+                    *slot = int_dot::vec_dot(ty, &weight_bytes[r * rb..(r + 1) * rb], &acts);
+                });
+            } else {
+                for (r, slot) in out.iter_mut().enumerate() {
+                    *slot = int_dot::vec_dot(ty, &weight_bytes[r * rb..(r + 1) * rb], &acts);
+                }
+            }
+            return;
+        }
+    }
+    if emulate_ggml && act_quant::act_quant_for_weight(ty) != act_quant::ActQuantKind::None {
+        let mut x_emu = vec![0.0f32; in_dim];
+        if act_quant::emulate_activation_for_weight(ty, x, &mut x_emu) {
+            matvec(ty, weight_bytes, in_dim, out_dim, &x_emu, out);
+            return;
+        }
+    }
+    matvec(ty, weight_bytes, in_dim, out_dim, x, out);
 }
 
 /// Root-Mean-Square Layer Normalization: `out[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`.

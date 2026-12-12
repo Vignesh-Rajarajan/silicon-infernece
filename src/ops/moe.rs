@@ -66,6 +66,17 @@ pub fn route_top_k(
 
 /// Runs the sparse MoE layer for a single token `x` (`d_model`), writing the weighted sum of
 /// the `top_k` active experts into `out` (`d_model`), and returning the chosen expert IDs.
+/// Per-expert intermediates in top-k order, laid out like llama.cpp's `(n, top_k)` tensors
+/// (`ffn_moe_gate_up`, `ffn_moe_situ`, `ffn_moe_down`, `ffn_moe_weights_scaled`).
+#[derive(Default, Debug, Clone)]
+pub struct MoeDebug {
+    pub gate_up: Vec<f32>,
+    pub situ: Vec<f32>,
+    /// Down projection output including the per-expert down `.scale`, before the routing weight.
+    pub down: Vec<f32>,
+    pub weights_scaled: Vec<f32>,
+}
+
 pub fn moe_forward(
     x: &[f32],
     w: &MoeLayerWeights<'_>,
@@ -75,7 +86,9 @@ pub fn moe_forward(
     route_scale: f32,
     situ_beta: f32,
     situ_linear_beta: f32,
+    emulate_ggml: bool,
     out: &mut [f32],
+    mut debug: Option<&mut MoeDebug>,
 ) -> Vec<usize> {
     let d_model = x.len();
     let routed = route_top_k(x, w.router_w, w.router_bias, n_experts, top_k, route_scale);
@@ -103,13 +116,14 @@ pub fn moe_forward(
         // read the mmap zero-copy without mutating weights, we multiply by `.scale[exp_id]` here!
         let gu_slice =
             &w.gate_up_bytes[exp_id * gate_up_expert_bytes..(exp_id + 1) * gate_up_expert_bytes];
-        quant::matvec(
+        quant::matvec_with_emu(
             w.gate_up_ty,
             gu_slice,
             d_model,
             gate_up_rows,
             x,
             &mut gate_up_buf,
+            emulate_ggml,
         );
         if let Some(scales) = w.gate_up_scale {
             let s = scales[exp_id];
@@ -120,22 +134,40 @@ pub fn moe_forward(
 
         // 2. SiTU activation: softcapped gate * sigmoid(gate) * softcapped up.
         // Verified against llama.cpp: `[0..ffn_dim]` is gate and `[ffn_dim..2*ffn_dim]` is up.
+        // Bit-exact with ggml: `SCALE` multiplies by the reciprocal (not divide), in graph order.
+        // An ulp here flips Q8_0 activation rounding in `down` and seeds ~1e-4 drift per layer.
+        let inv_beta = 1.0 / situ_beta;
+        let inv_lin_beta = 1.0 / situ_linear_beta;
         for i in 0..ffn_dim {
             let g = gate_up_buf[i];
             let u = gate_up_buf[ffn_dim + i];
-            let g_act = situ_beta * (g / situ_beta).tanh() * sigmoid(g);
-            let u_act = situ_linear_beta * (u / situ_linear_beta).tanh();
+            let g_act = (situ_beta * (g * inv_beta).tanh()) * sigmoid(g);
+            let u_act = situ_linear_beta * (u * inv_lin_beta).tanh();
             hidden_buf[i] = g_act * u_act;
         }
 
         // 3. Down projection matvec for expert `exp_id`
         let dn_slice =
             &w.down_bytes[exp_id * down_expert_bytes..(exp_id + 1) * down_expert_bytes];
-        quant::matvec(w.down_ty, dn_slice, ffn_dim, d_model, &hidden_buf, &mut down_buf);
+        quant::matvec_with_emu(
+            w.down_ty,
+            dn_slice,
+            ffn_dim,
+            d_model,
+            &hidden_buf,
+            &mut down_buf,
+            emulate_ggml,
+        );
 
         // Multiply by per-expert down scale * routing weight and accumulate into `out`.
         let dn_scale = w.down_scale.map(|s| s[exp_id]).unwrap_or(1.0);
         let total_scale = weight * dn_scale;
+        if let Some(dbg) = debug.as_deref_mut() {
+            dbg.gate_up.extend_from_slice(&gate_up_buf);
+            dbg.situ.extend_from_slice(&hidden_buf);
+            dbg.down.extend(down_buf.iter().map(|v| v * dn_scale));
+            dbg.weights_scaled.push(weight);
+        }
         for i in 0..d_model {
             out[i] += down_buf[i] * total_scale;
         }

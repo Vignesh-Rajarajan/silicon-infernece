@@ -40,6 +40,61 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (mant << 13))
 }
 
+/// Converts an `f32` into IEEE-754 half-precision (`f16`) with round-to-nearest-even.
+///
+/// Used for:
+/// - `Q8_0` activation block scales (`d`) in GGML emulation (`act_quant.rs`)
+/// - `f16` KV cache storage (matching `llama.cpp`'s default KV cache precision).
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        // Inf or NaN
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00 | ((mant >> 13) as u16);
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        // Overflow -> infinity
+        return sign | 0x7c00;
+    }
+    if unbiased < -24 {
+        // Too small even for smallest f16 subnormal -> signed zero
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal f16: shift implicit 1 + mantissa right with round-to-nearest-even.
+        let shift = (-14 - unbiased) as u32; // 1..=10
+        let full_mant = 0x0080_0000 | mant;
+        let total_shift = shift + 13; // 14..=23
+        let half = 1u32 << (total_shift - 1);
+        let lsb = (full_mant >> total_shift) & 1;
+        let rounded = (full_mant + (half - 1) + lsb) >> total_shift;
+        return sign | (rounded as u16);
+    }
+
+    // Normal f16: round mantissa from 23 bits down to 10 bits (round-to-nearest-even).
+    let half_exp = (unbiased + 15) as u32;
+    let lsb = (mant >> 13) & 1;
+    let rounded_mant = mant + 0x0000_0fff + lsb;
+    if (rounded_mant & 0x0080_0000) != 0 {
+        // Mantissa overflowed into exponent
+        let new_exp = half_exp + 1;
+        if new_exp >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | ((new_exp as u16) << 10);
+    }
+    sign | ((half_exp as u16) << 10) | ((rounded_mant >> 13) as u16)
+}
+
 /// Converts a Brain Float 16 (`bf16`, 1 sign + 8 exp + 7 mantissa) into `f32`.
 ///
 /// Why this is a single shift:
@@ -47,6 +102,19 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 #[inline]
 pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
+}
+
+/// Converts an `f32` into `bf16` using IEEE-754 round-to-nearest-even.
+#[inline]
+pub fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        // Preserve NaN
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x0000_7fff + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
 }
 
 /// Converts an unsigned 8-bit FP8 E4M3 scale (`UE4M3`, bias = 7) into `f32`, pre-halved
