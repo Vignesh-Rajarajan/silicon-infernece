@@ -36,8 +36,8 @@ kernel void prepare_qkvr_and_append_kv_f32(
     device float*       r              [[buffer(3)]],
     device const float* q_clip_scale   [[buffer(4)]],
     device const float* rel_clip_scale [[buffer(5)]],
-    device float*       kv_k           [[buffer(6)]],
-    device float*       kv_v           [[buffer(7)]],
+    device half*        kv_k           [[buffer(6)]],
+    device half*        kv_v           [[buffer(7)]],
     device uint*        kv_abs_pos     [[buffer(8)]],
     constant PrepAttnParams& p         [[buffer(9)]],
     uint tg_id                         [[threadgroup_position_in_grid]],
@@ -103,7 +103,7 @@ kernel void prepare_qkvr_and_append_kv_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float k_final = kv * tg_scale;
         k[off] = k_final;
-        kv_k[uint64_t(slot) * uint64_t(kv_dim) + off] = k_final;
+        kv_k[uint64_t(slot) * uint64_t(kv_dim) + off] = half(k_final);
 
         // 2. Unit RMSNorm V (no gamma)
         float vv = v[off];
@@ -117,7 +117,7 @@ kernel void prepare_qkvr_and_append_kv_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float v_final = vv * tg_scale;
         v[off] = v_final;
-        kv_v[uint64_t(slot) * uint64_t(kv_dim) + off] = v_final;
+        kv_v[uint64_t(slot) * uint64_t(kv_dim) + off] = half(v_final);
 
         if (kh == 0u && tid == 0u) {
             kv_abs_pos[slot] = p.pos;
@@ -146,8 +146,8 @@ struct DecodeAttnParams {
 kernel void decode_attention_f32(
     device const float* q              [[buffer(0)]],
     device const float* r              [[buffer(1)]],
-    device const float* kv_k           [[buffer(2)]],
-    device const float* kv_v           [[buffer(3)]],
+    device const half*  kv_k           [[buffer(2)]],
+    device const half*  kv_v           [[buffer(3)]],
     device const uint*  kv_abs_pos     [[buffer(4)]],
     device const float* rel_bias_table [[buffer(5)]],
     device const float* sink_logits    [[buffer(6)]],
@@ -184,7 +184,7 @@ kernel void decode_attention_f32(
             continue;
         }
 
-        float k_val = kv_k[uint64_t(slot) * uint64_t(kv_dim) + kv_off];
+        float k_val = float(kv_k[uint64_t(slot) * uint64_t(kv_dim) + kv_off]);
         float s = simd_sum(q_val * k_val);
         if (lane == 0u) tg_dot[simd_id] = s;
 
@@ -208,7 +208,7 @@ kernel void decode_attention_f32(
         float alpha = exp(m - new_m);
         float p_w = exp(logit - new_m);
         l = fma(l, alpha, p_w);
-        float v_val = kv_v[uint64_t(slot) * uint64_t(kv_dim) + kv_off];
+        float v_val = float(kv_v[uint64_t(slot) * uint64_t(kv_dim) + kv_off]);
         acc = fma(acc, alpha, p_w * v_val);
         m = new_m;
     }

@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::process;
 use std::time::Instant;
 
-use inkling_rs::chat::{ChatMessage, ChatTemplate, StopCriteria};
+use inkling_rs::chat::{ChatMessage, ChatStreamFormatter, ChatTemplate, StopCriteria};
 use inkling_rs::config::Inkling2Config;
 use inkling_rs::engine::Engine;
 use inkling_rs::gguf::GgufFile;
@@ -16,6 +16,8 @@ use inkling_rs::tokenizer::Tokenizer;
 
 #[cfg(target_os = "macos")]
 use inkling_rs::metal::{percentiles, MetalModel, MetalTokenStats};
+#[cfg(target_os = "macos")]
+use inkling_rs::server::{run_metal_server, ServerConfig};
 
 const DEFAULT_MODEL_PATH: &str =
     "/Users/vignesh/Desktop/infer-engine/inkling-gguf/Inkling-2-Mini-UD-IQ1_S.gguf";
@@ -35,6 +37,12 @@ struct Cli {
     bench: bool,
     profile: bool,
     chat: bool,
+    repl: bool,
+    serve: bool,
+    host: String,
+    port: u16,
+    hide_thinking: bool,
+    raw_tags: bool,
     greedy: bool,
     max_tokens: usize,
     emu: bool,
@@ -53,15 +61,21 @@ fn print_usage() {
         "Usage: inkling-rs [options] [prompt]\n\
          \x20 -m, --model <path>        GGUF model path (or $INKLING_MODEL)\n\
          \x20 -p, --prompt <text>       Input prompt (default: \"The capital of France is\")\n\
-         \x20     --backend <cpu|metal> Execution backend (default: cpu)\n\
+         \x20     --backend <cpu|metal> Execution backend (default: cpu; metal for --repl/--serve on macOS)\n\
          \x20     --check               Side-by-side CPU vs Metal parity check (every visit + 32 greedy tok)\n\
          \x20     --bench               Print per-token latency, GPU time, bytes read, GB/s, and p50/p95\n\
          \x20     --profile             Print per-stage GPU time and bandwidth breakdown for 1 warm decode token\n\
          \x20     --chat                Render prompt with GGUF tokenizer.chat_template\n\
-         \x20     --system <text>       Optional system message (used with --chat)\n\
-         \x20     --effort <0.0..0.99>  Thinking effort level (used with --chat)\n\
+         \x20     --repl                Interactive multi-turn Metal chat with persistent KV cache\n\
+         \x20     --serve               Start local OpenAI-compatible HTTP server (/v1/chat/completions)\n\
+         \x20     --host <addr>         HTTP bind address for --serve (default: 127.0.0.1)\n\
+         \x20     --port <N>            HTTP bind port for --serve (default: 8080)\n\
+         \x20     --hide-thinking       Suppress thinking tokens in --chat / --repl output\n\
+         \x20     --raw-tags            Print raw special tags (<|content_thinking|>, etc.) in chat mode\n\
+         \x20     --system <text>       Optional system message (used with --chat / --repl)\n\
+         \x20     --effort <0.0..0.99>  Thinking effort level (used with --chat / --repl / --serve)\n\
          \x20     --greedy              Greedy argmax decoding (lowest ID wins ties)\n\
-         \x20 -n, --max-tokens <N>      Max new tokens to generate (default: 64; 32 with --check)\n\
+         \x20 -n, --max-tokens <N>      Max new tokens (default: 64; 32 --check; 1024 --repl/--serve)\n\
          \x20     --emu                 Enable GGML Q8_K/Q8_0/f16 CPU emulation (or $INKLING_Q8_EMU=1)\n\
          \x20     --temp <f>            Sampling temperature (default: 0.7; ignored if --greedy)\n\
          \x20     --top-k <N>           Top-k cutoff (default: 40; 0 disables)\n\
@@ -79,10 +93,17 @@ fn parse_cli() -> Cli {
     let mut prompt: Option<String> = None;
     let mut system_prompt: Option<String> = None;
     let mut backend = Backend::Cpu;
+    let mut backend_explicit = false;
     let mut check = false;
     let mut bench = false;
     let mut profile = false;
     let mut chat = false;
+    let mut repl = false;
+    let mut serve = false;
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut hide_thinking = false;
+    let mut raw_tags = false;
     let mut greedy = false;
     let mut max_tokens: usize = 64;
     let mut max_tokens_explicit = false;
@@ -121,6 +142,7 @@ fn parse_cli() -> Cli {
                         process::exit(1);
                     }
                 };
+                backend_explicit = true;
                 i += 2;
             }
             "--check" => {
@@ -141,6 +163,32 @@ fn parse_cli() -> Cli {
             }
             "--chat" => {
                 chat = true;
+                i += 1;
+            }
+            "--repl" => {
+                repl = true;
+                chat = true;
+                i += 1;
+            }
+            "--serve" => {
+                serve = true;
+                chat = true;
+                i += 1;
+            }
+            "--host" if i + 1 < args.len() => {
+                host = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().expect("--port must be a u16");
+                i += 2;
+            }
+            "--hide-thinking" => {
+                hide_thinking = true;
+                i += 1;
+            }
+            "--raw-tags" => {
+                raw_tags = true;
                 i += 1;
             }
             "--greedy" => {
@@ -203,6 +251,15 @@ fn parse_cli() -> Cli {
         }
     }
 
+    if repl || serve {
+        #[cfg(target_os = "macos")]
+        if !backend_explicit {
+            backend = Backend::Metal;
+        }
+        if !max_tokens_explicit {
+            max_tokens = 1024;
+        }
+    }
     if check && !max_tokens_explicit {
         max_tokens = 32;
     }
@@ -216,6 +273,12 @@ fn parse_cli() -> Cli {
         bench,
         profile,
         chat,
+        repl,
+        serve,
+        host,
+        port,
+        hide_thinking,
+        raw_tags,
         greedy,
         max_tokens,
         emu,
@@ -494,7 +557,7 @@ fn run_metal(
         let _ = io::stdout().flush();
     }
 
-    // Batched / chunked Metal prefill (up to MAX_PREFILL_CHUNK = 32 tokens per chunk)
+    // Batched / chunked Metal prefill (up to MAX_PREFILL_CHUNK = 64 tokens per chunk)
     let tp0 = Instant::now();
     let (mut last_logits, prefill_stats) = model.prefill(&prompt_ids, &mut state);
     let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
@@ -504,6 +567,8 @@ fn run_metal(
     let mut generated_text = String::new();
     let mut token_stats: Vec<MetalTokenStats> = Vec::with_capacity(cli.max_tokens);
     let mut generated_tokens = 0usize;
+    let mut formatter = ChatStreamFormatter::new(cli.hide_thinking, cli.raw_tags);
+    let mut stdout = io::stdout();
 
     if cli.bench {
         eprintln!(
@@ -524,8 +589,12 @@ fn run_metal(
         history.push(next_id);
 
         if !cli.bench {
-            print!("{piece}");
-            let _ = io::stdout().flush();
+            if cli.chat {
+                let _ = formatter.push(&piece, &mut stdout);
+            } else {
+                let _ = write!(stdout, "{piece}");
+                let _ = stdout.flush();
+            }
         }
 
         if stop.matches_stop_string(&generated_text) {
@@ -552,7 +621,11 @@ fn run_metal(
     let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
 
     if !cli.bench {
-        println!();
+        if cli.chat {
+            let _ = formatter.finish(&mut stdout);
+        } else {
+            println!();
+        }
     } else {
         println!("\n{}{}", if cli.chat { "" } else { &cli.prompt }, generated_text);
     }
@@ -607,6 +680,38 @@ fn run_metal(
     }
 
     if cli.profile {
+        // 1. Batched prefill chunk profile (64 tokens on a fresh state)
+        let mut chunk_ids = Vec::with_capacity(64);
+        while chunk_ids.len() < 64 {
+            chunk_ids.extend_from_slice(&prompt_ids);
+        }
+        chunk_ids.truncate(64);
+        let mut pstate = model.new_state().expect("MetalState alloc failed");
+        let p_rows = model.profile_chunk(&chunk_ids, &mut pstate);
+        let p_total_ms: f64 = p_rows.iter().map(|r| r.1).sum();
+        let p_total_b: u64 = p_rows.iter().map(|r| r.2).sum();
+        eprintln!(
+            "\n=== Metal Per-Stage GPU Profile ({}-token prefill chunk) ===\n{:26} | {:>8} | {:>6} | {:>9} | {:>8} | {:>5}",
+            chunk_ids.len(), "stage", "gpu_ms", "%_tot", "read_MB", "GB/s", "calls"
+        );
+        for (name, ms, bytes, calls) in &p_rows {
+            let pct = if p_total_ms > 0.0 { (*ms / p_total_ms) * 100.0 } else { 0.0 };
+            let mb = *bytes as f64 / 1e6;
+            let gbs = if *ms > 0.0 { (*bytes as f64) / (*ms * 1e6) } else { 0.0 };
+            eprintln!("{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | {:>5}", name, ms, pct, mb, gbs, calls);
+        }
+        let p_tot_gbs = if p_total_ms > 0.0 { (p_total_b as f64) / (p_total_ms * 1e6) } else { 0.0 };
+        eprintln!(
+            "{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | ({:.1} tok/s)",
+            "TOTAL",
+            p_total_ms,
+            100.0,
+            p_total_b as f64 / 1e6,
+            p_tot_gbs,
+            if p_total_ms > 0.0 { chunk_ids.len() as f64 / (p_total_ms / 1000.0) } else { 0.0 },
+        );
+
+        // 2. Single warm decode token profile
         let rows = model.profile_token(*history.last().unwrap(), &mut state);
         let total_ms: f64 = rows.iter().map(|r| r.1).sum();
         let total_b: u64 = rows.iter().map(|r| r.2).sum();
@@ -628,6 +733,214 @@ fn run_metal(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn run_metal_repl(
+    cli: &Cli,
+    cfg: &Inkling2Config,
+    gguf: &GgufFile,
+    mmap: &MmapFile,
+    tok: &Tokenizer,
+) {
+    let t0 = Instant::now();
+    let model = MetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
+    let mut state = model.new_state().expect("MetalState alloc failed");
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let tmpl = ChatTemplate::from_gguf(gguf).unwrap_or_else(|e| {
+        eprintln!("Failed to load chat template: {e}");
+        process::exit(1);
+    });
+    let mut sampler = build_sampler(cli);
+    let stop = StopCriteria::default_for_tokenizer(tok, cli.stop_strings.clone());
+    let end_msg_id = tok.token_id("<|end_message|>");
+
+    let mut effort = cli.reasoning_effort;
+    let mut hide_thinking = cli.hide_thinking;
+    let mut turn = 0usize;
+    let mut history: Vec<u32> = Vec::new();
+    let mut pending_tail: Vec<u32> = Vec::new();
+
+    eprintln!(
+        "Loaded {} on Metal ({}) in {:.2} ms | REPL (max_tokens={}, max_ctx={}, effort={})",
+        cfg.name,
+        model.dev.name(),
+        load_ms,
+        cli.max_tokens,
+        state.max_ctx,
+        effort.map(|e| format!("{e:.2}")).unwrap_or_else(|| "default".to_string()),
+    );
+    eprintln!("Commands: /clear (reset KV), /thinking (toggle thinking), /effort <0.0..0.99>, /exit");
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut stdout = io::stdout();
+
+    loop {
+        let _ = write!(stdout, "\n> ");
+        let _ = stdout.flush();
+
+        let Some(Ok(raw_line)) = lines.next() else {
+            println!();
+            break;
+        };
+        let input = raw_line.trim();
+        if input.is_empty() {
+            continue;
+        }
+
+        if input.starts_with('/') {
+            let mut parts = input.splitn(2, char::is_whitespace);
+            let cmd = parts.next().unwrap_or("");
+            let arg = parts.next().map(str::trim).unwrap_or("");
+            match cmd {
+                "/exit" | "/quit" => break,
+                "/clear" | "/reset" => {
+                    state.reset();
+                    history.clear();
+                    pending_tail.clear();
+                    turn = 0;
+                    eprintln!("[cleared KV cache]");
+                }
+                "/thinking" => {
+                    hide_thinking = !hide_thinking;
+                    eprintln!(
+                        "[thinking display: {}]",
+                        if hide_thinking { "hidden" } else { "shown" }
+                    );
+                }
+                "/effort" => {
+                    if arg.is_empty() {
+                        eprintln!(
+                            "[effort: {}]",
+                            effort.map(|e| format!("{e:.2}")).unwrap_or_else(|| "default".to_string())
+                        );
+                    } else if let Ok(v) = arg.parse::<f32>() {
+                        effort = Some(v);
+                        if turn > 0 {
+                            eprintln!("[effort set to {v:.2} — run /clear to apply to a fresh session]");
+                        } else {
+                            eprintln!("[effort set to {v:.2}]");
+                        }
+                    } else {
+                        eprintln!("[invalid effort '{arg}' — expected a float like 0.0 or 0.5]");
+                    }
+                }
+                _ => {
+                    eprintln!("[unknown command '{cmd}' — try /clear, /thinking, /effort <f>, /exit]");
+                }
+            }
+            continue;
+        }
+
+        let turn_ids: Vec<u32> = if turn == 0 {
+            let mut msgs = Vec::new();
+            if let Some(sys) = &cli.system_prompt {
+                msgs.push(ChatMessage::system(sys));
+            }
+            msgs.push(ChatMessage::user(input));
+            let rendered = tmpl.render(&msgs, effort).unwrap_or_else(|e| {
+                eprintln!("Failed to render chat template: {e}");
+                process::exit(1);
+            });
+            tok.encode(&rendered)
+        } else {
+            let mut ids = std::mem::take(&mut pending_tail);
+            let turn_str = format!("<|message_user|><|content_text|>{input}<|end_message|>");
+            ids.extend(tok.encode(&turn_str));
+            ids
+        };
+
+        if state.pos + turn_ids.len() + 2 >= state.max_ctx {
+            eprintln!(
+                "[context limit reached ({}/{} tokens) — run /clear to start a fresh session]",
+                state.pos,
+                state.max_ctx
+            );
+            continue;
+        }
+
+        let tp0 = Instant::now();
+        let (mut last_logits, prefill_stats) = model.prefill(&turn_ids, &mut state);
+        let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+        history.extend_from_slice(&turn_ids);
+
+        let mut formatter = ChatStreamFormatter::new(hide_thinking, cli.raw_tags);
+        let mut generated_text = String::new();
+        let mut generated_tokens = 0usize;
+        let mut decode_fwds = 0usize;
+        let mut last_gen_id: Option<u32> = None;
+        let mut unforwarded_id: Option<u32> = None;
+
+        let td0 = Instant::now();
+        for step in 0..cli.max_tokens {
+            let next_id = sampler.sample(&last_logits, &history);
+            if stop.is_stop_token(next_id) {
+                break;
+            }
+            let piece = tok.decode(&[next_id]);
+            generated_text.push_str(&piece);
+            generated_tokens += 1;
+            history.push(next_id);
+            last_gen_id = Some(next_id);
+            unforwarded_id = Some(next_id);
+
+            let _ = formatter.push(&piece, &mut stdout);
+
+            if stop.matches_stop_string(&generated_text) {
+                break;
+            }
+
+            if step + 1 < cli.max_tokens {
+                if state.pos + 1 >= state.max_ctx {
+                    eprintln!("\n[context limit reached mid-turn — run /clear]");
+                    break;
+                }
+                let (logits, _) = model.forward_token(next_id, &mut state, true);
+                last_logits = logits;
+                decode_fwds += 1;
+                unforwarded_id = None;
+            }
+        }
+        let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
+        let _ = formatter.finish(&mut stdout);
+
+        // If the turn stopped before feeding <|end_message|> (e.g. hit -n max_tokens),
+        // queue the un-forwarded token and a closing <|end_message|> for the next prefill.
+        if let Some(uid) = unforwarded_id {
+            pending_tail.push(uid);
+        }
+        if let Some(em_id) = end_msg_id {
+            if last_gen_id != Some(em_id) {
+                pending_tail.push(em_id);
+            }
+        }
+
+        turn += 1;
+        let prefill_gpu_tok_s = if prefill_stats.gpu_ms > 0.0 {
+            turn_ids.len() as f64 / (prefill_stats.gpu_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let decode_tok_s = if decode_ms > 0.0 && decode_fwds > 0 {
+            decode_fwds as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[turn {} | prefill: {} tok, {:.1} ms gpu ({:.1} tok/s), {:.1} ms wall | decode: {} tok ({:.2} tok/s) | ctx: {}/{}]",
+            turn,
+            turn_ids.len(),
+            prefill_stats.gpu_ms,
+            prefill_gpu_tok_s,
+            prefill_ms,
+            generated_tokens,
+            decode_tok_s,
+            state.pos,
+            state.max_ctx,
+        );
+    }
+}
+
 fn main() {
     let cli = parse_cli();
 
@@ -639,16 +952,34 @@ fn main() {
     let cfg = Inkling2Config::from_gguf(&gguf).expect("Config parse failed");
     let tok = Tokenizer::from_gguf(&gguf).expect("Tokenizer load failed");
     let mmap = MmapFile::open(&cli.model_path).expect("mmap failed");
-    let rendered_prompt = render_prompt(&cli, &gguf);
 
     match cli.backend {
         Backend::Metal => {
             #[cfg(target_os = "macos")]
             {
-                if cli.check {
-                    run_metal_check(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+                if cli.serve {
+                    let srv_cfg = ServerConfig {
+                        host: cli.host.clone(),
+                        port: cli.port,
+                        default_max_tokens: cli.max_tokens,
+                        default_effort: cli.reasoning_effort,
+                        default_temp: if cli.greedy { 0.0 } else { cli.temp },
+                        default_top_k: cli.top_k,
+                        default_top_p: cli.top_p,
+                        default_min_p: cli.min_p,
+                        default_rep_penalty: cli.rep_penalty,
+                        default_seed: cli.seed,
+                    };
+                    run_metal_server(&srv_cfg, &cfg, &gguf, &mmap, &tok);
+                } else if cli.repl {
+                    run_metal_repl(&cli, &cfg, &gguf, &mmap, &tok);
                 } else {
-                    run_metal(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+                    let rendered_prompt = render_prompt(&cli, &gguf);
+                    if cli.check {
+                        run_metal_check(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+                    } else {
+                        run_metal(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+                    }
                 }
                 return;
             }
@@ -658,9 +989,15 @@ fn main() {
                 process::exit(1);
             }
         }
-        Backend::Cpu => {}
+        Backend::Cpu => {
+            if cli.repl || cli.serve {
+                eprintln!("--repl and --serve currently require --backend metal (macOS)");
+                process::exit(1);
+            }
+        }
     }
 
+    let rendered_prompt = render_prompt(&cli, &gguf);
     let model = Inkling2Model::load(cfg.clone(), &gguf, &mmap).expect("Model load failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -686,11 +1023,21 @@ fn main() {
         let _ = io::stdout().flush();
     }
 
+    let mut formatter = ChatStreamFormatter::new(cli.hide_thinking, cli.raw_tags);
+    let mut stdout = io::stdout();
     let stats = engine.generate(&rendered_prompt, cli.max_tokens, &mut sampler, &stop, |_id, piece| {
-        print!("{piece}");
-        let _ = io::stdout().flush();
+        if cli.chat {
+            let _ = formatter.push(piece, &mut stdout);
+        } else {
+            let _ = write!(stdout, "{piece}");
+            let _ = stdout.flush();
+        }
     });
-    println!();
+    if cli.chat {
+        let _ = formatter.finish(&mut stdout);
+    } else {
+        println!();
+    }
 
     eprintln!(
         "\n[timings] prefill: {} tok in {:.1} ms ({:.2} tok/s) | decode: {} tok ({} fwd) in {:.1} ms ({:.1} ms/tok, {:.2} tok/s)",

@@ -170,6 +170,104 @@ impl StopCriteria {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamSection {
+    Idle,
+    Thinking,
+    Answer,
+}
+
+/// Formats Inkling-2's streamed chat tokens cleanly for terminal display:
+/// strips `<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`, and `<|end_message|>`,
+/// renders thinking dimmed (or hides it with `hide_thinking`), and always resets ANSI state.
+pub struct ChatStreamFormatter {
+    hide_thinking: bool,
+    raw_tags: bool,
+    section: StreamSection,
+    printed_thinking_header: bool,
+    thinking_active_ansi: bool,
+    printed_any_answer: bool,
+}
+
+impl ChatStreamFormatter {
+    pub fn new(hide_thinking: bool, raw_tags: bool) -> Self {
+        Self {
+            hide_thinking,
+            raw_tags,
+            section: StreamSection::Idle,
+            printed_thinking_header: false,
+            thinking_active_ansi: false,
+            printed_any_answer: false,
+        }
+    }
+
+    /// Processes one decoded token piece and writes formatted output to `w`.
+    pub fn push<W: io::Write>(&mut self, piece: &str, w: &mut W) -> io::Result<()> {
+        if self.raw_tags {
+            write!(w, "{piece}")?;
+            return w.flush();
+        }
+
+        match piece {
+            "<|message_model|>" | "<|content_model_end_sampling|>" => Ok(()),
+            "<|content_thinking|>" => {
+                self.section = StreamSection::Thinking;
+                if !self.hide_thinking {
+                    write!(w, "\x1b[2m[Thinking]\n")?;
+                    self.printed_thinking_header = true;
+                    self.thinking_active_ansi = true;
+                    w.flush()?;
+                }
+                Ok(())
+            }
+            "<|content_text|>" => {
+                if self.thinking_active_ansi {
+                    write!(w, "\x1b[0m\n\n")?;
+                    self.thinking_active_ansi = false;
+                } else if self.printed_thinking_header {
+                    write!(w, "\n\n")?;
+                }
+                self.section = StreamSection::Answer;
+                w.flush()
+            }
+            "<|end_message|>" => {
+                if self.thinking_active_ansi {
+                    write!(w, "\x1b[0m")?;
+                    self.thinking_active_ansi = false;
+                }
+                self.section = StreamSection::Idle;
+                w.flush()
+            }
+            other => {
+                match self.section {
+                    StreamSection::Thinking => {
+                        if !self.hide_thinking {
+                            write!(w, "{other}")?;
+                            w.flush()?;
+                        }
+                    }
+                    StreamSection::Answer | StreamSection::Idle => {
+                        self.printed_any_answer = true;
+                        write!(w, "{other}")?;
+                        w.flush()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Resets any open ANSI escape sequence and prints a trailing newline.
+    pub fn finish<W: io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        if self.thinking_active_ansi {
+            write!(w, "\x1b[0m")?;
+            self.thinking_active_ansi = false;
+        }
+        writeln!(w)?;
+        w.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

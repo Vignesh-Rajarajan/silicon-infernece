@@ -585,8 +585,8 @@ pub struct MetalVisitState {
     pub is_local: bool,
     pub cap: usize,
     pub kv_dim: usize,
-    pub kv_k: MtlBuf,       // f32 * (cap * kv_dim)
-    pub kv_v: MtlBuf,       // f32 * (cap * kv_dim)
+    pub kv_k: MtlBuf,       // half (F16) * (cap * kv_dim)
+    pub kv_v: MtlBuf,       // half (F16) * (cap * kv_dim)
     pub kv_abs_pos: MtlBuf, // u32 * cap
     pub k_sconv_hist: MtlBuf,
     pub v_sconv_hist: MtlBuf,
@@ -616,8 +616,8 @@ impl MetalVisitState {
         let sconv_kv_bytes = hist_slots * kv_dim * 4;
         let sconv_d_bytes = hist_slots * d * 4;
 
-        let kv_k = alloc_shared(device, cap * kv_dim * 4)?;
-        let kv_v = alloc_shared(device, cap * kv_dim * 4)?;
+        let kv_k = alloc_shared(device, cap * kv_dim * 2)?;
+        let kv_v = alloc_shared(device, cap * kv_dim * 2)?;
         let kv_abs_pos = alloc_shared(device, cap * 4)?;
         let k_sconv_hist = alloc_shared(device, sconv_kv_bytes)?;
         let v_sconv_hist = alloc_shared(device, sconv_kv_bytes)?;

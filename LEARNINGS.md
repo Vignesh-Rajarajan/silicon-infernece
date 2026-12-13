@@ -202,8 +202,10 @@ When our first full forward pass disagreed with `llama.cpp`, guessing which of t
 | **M6.2** | `--profile` showed router took `8.43 ms` (`6.7 GB/s`), `loop_ctrl` read `226.5 MB` F32, and low-bit MoE (`IQ1S`/`Q2_0`) hit `15–22 GB/s` | Router ran on 1 TG in F32; low-bit quants (0.20–0.32 B/wt) hit M2's FP32 ALU ceiling (`36 FLOP/byte`) | Split router into 16-TG F16 scores + top-8 select, moved `loop_ctrl` to F16 (`113.2 MB`), switched low-bit inner dots to 2× FP16 `half4`/`half2` ALU + quad-row `dot_row4_q2_0` -> **`13.28 tok/s` (31.7 GB/s)** |
 | **M6.3** | Router top-8 took `5.34 ms` on 1 thread; `loop_ctrl` did `copy_vec` round-trips; `Q2_0`/`Q8_0`/`Q6_K`/IQ kernels had low lane/row amortization | Serial 1,024-iter top-8 scan; uncoalesced `loop_ctrl_apply`; 1-block/lane `Q2_0` left 28/32 lanes idle | 32-lane SIMD `simd_max`/`simd_min` top-8 (`5.34 -> 1.42 ms`), in-place coalesced `loop_ctrl_apply_f16` (`4.76 -> 3.09 ms`), ALU `ksign_7to8`, quad-row `Q8_0`/`Q6_K`/`IQ4_XS`/IQ Gate+Up + 8-lane `Q2_0` -> **`15.78 tok/s` (37.6 GB/s)** |
 | **M6.4** | Experimenting with per-TG SRAM `tg_grid`/`tg_x` copies + `packed_char4` *regressed* to `15.22 tok/s` (`64.49 ms`) | 576 TGs × 2–16 KB SRAM copies added ~74+ MB of redundant reads & cut occupancy; 1-byte `packed_char4` slowed loads | Reverted SRAM copies & `packed_char4`, kept `float4` `rmsnorm`/`attn_res_mix`, quad-row `Q4_K`/`Q5_K`, and register-only 8-lane `uint16` `moe_down_q2_0` -> **`16.33 tok/s` (39.1 GB/s)** |
-| **Step 3** | Prefill ran token-by-token at `0.65 tok/s` wall (`~7.7 s` even for 5 tokens); local ring KV could overwrite earlier chunk tokens | Single-token prefill re-read all weights per token; macOS Metal also spends `~7.26 s` wiring the 7.23 GiB NoCopy `mmap` buffer on first `commit()` | Added `kernels/prefill.metal` (`MAX_PREFILL_CHUNK = 64`), 4-token-tiled GEMMs (15 formats), zero-atomic GPU expert-grouped MoE, `1088`-slot local KV rings, and separate `wall`/`gpu` prefill timers -> **`23.67 tok/s` GPU prefill** (`logits_cos = 1.000000`) |
+| **Step 3** | Prefill ran token-by-token at `0.65 tok/s` wall (`~7.7 s` even for 5 tokens); local ring KV could overwrite earlier chunk tokens | Single-token prefill re-read all weights per token; macOS Metal also spends `~7.26 s` wiring the 7.23 GiB NoCopy `mmap` buffer on first `commit()` | Added `kernels/prefill.metal` (`MAX_PREFILL_CHUNK = 64`), 4-token-tiled GEMMs (15 formats), zero-atomic GPU expert-grouped MoE, `1088`-slot local KV rings, and separate `wall`/`gpu` prefill timers -> **`21.1–23.7 tok/s` GPU prefill** (`logits_cos = 1.000000`) |
 | **Chat Fix** | `--chat` stopped right after `<|content_thinking|>` without ever printing the final `<|content_text|>` answer | `StopCriteria::default_for_tokenizer` included `<|end_message|>` (`200010`), which ends the *thinking* block before the model opens `<|content_text|>` | Removed `<|end_message|>` from default stop tokens (stop on `eos_token_id = 200006` `<|content_model_end_sampling|>`) -> full thinking + final answer streams cleanly |
+| **#1–#3 (App)** | Needed persistent multi-turn CLI, smaller KV footprint, and API serving without losing the ~7.3 s Metal page-wiring warmup | One-shot CLI paid cold wiring every run; F32 KV doubled RAM/BW; OpenAI clients expect JSON/SSE + `reasoning_content` | Added `--repl` + `ChatStreamFormatter` (`--hide-thinking`), F16 KV cache (`device half*`), and zero-dep `--serve` HTTP/SSE server (`src/server.rs`) with exact prefix KV reuse |
+| **#4 (Prefill)** | 64-token prefill sat at `3,034.58 ms` (`21.1 tok/s`); Attempt 4 (`simdgroup` MoE) & Attempt 5 (`t8` MoE + dynamic `n_tiles`) regressed badly | Inner-loop `simd_sum` hurt dense GEMM; runtime `tn < n_tiles` bound prevented Metal from unrolling `simdgroup_float8x8 acc[4]` (stack spill, 2.7× slowdown!); 8-token MoE spilled M2 registers | Compile-time-unrolled `simdgroup_half8x8` 16×64 GEMM (`730 -> 208.44 ms`, **3.50×**) + 4-token register-tiled grouped MoE + dual-row `Q2_0` -> **`1,375.08 ms` (`46.5 tok/s`, 2.21× speedup)**, **32/32 parity** |
 
 ---
 
@@ -248,14 +250,14 @@ We split the Metal backend cleanly into **3 Rust host files** (`src/metal/`) and
 
 | File | Role | Key Mechanisms |
 |---|---|---|
-| `build.rs` + `src/metal/device.rs` | Shader compilation & pipeline cache | Concatenates all 5 `.metal` files in order (`dequant` -> `ops` -> `matvec` -> `moe` -> `attention`). Tries `xcrun metal` at build time for an AOT `.metallib`; if Xcode's Metal CLI isn't installed (our M2 Air has Command Line Tools only), `MetalDevice::new()` compiles the embedded MSL string at runtime via `newLibraryWithSource` in ~150 ms and pre-warms all `MTLComputePipelineState`s into a `HashMap`. |
-| `src/metal/buffers.rs` | Zero-copy weights, packed arenas, scratch & KV state | `ZeroCopyWeights` (`newBufferWithBytesNoCopy` over `mmap`), `IqGrids` (~32 KB codebook buffer), `F32ArenaBuilder` (norms, convs, biases, clip scales), `F16ArenaBuilder` (routers & loop controllers at half size), `MetalScratch` (reusable activation buffers), and `MetalState` (40 local 1,024-slot rings + 8 global `max_ctx` KV caches + 4 short-conv histories per visit). |
-| `src/metal/graph.rs` | 48-visit GPU graph encoder & profiler | `forward_token` encodes **all 48 visits + unembed + softcap into ONE `MTLCommandBuffer`** and **ONE `MTLComputeCommandEncoder`**. Also provides `forward_token_traced` (commits after every visit for `--check` cosine audits) and `profile_token` (times each stage with `cmd.GPUStartTime()`/`cmd.GPUEndTime()` for `--profile`). |
-| `kernels/dequant.metal` | Dequantize-on-the-fly dot products (`dot_row2_*` & `dot_row4_q2_0`) | All 15 GGML formats (`F32`, `F16`, `BF16`, `Q8_0`, `Q2_0`, `NVFP4`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`) computed directly from compressed bytes with 32-lane SIMD reductions. |
-| `kernels/matvec.metal` | Dense projections & GPU embedding lookup | `embed_lookup_iq4_xs` + 15 `matvec_<fmt>` kernels for Q/K/V/Rel/Gate/Sink/Output/Unembed (4 SIMDs × 2 rows = 8 output rows per threadgroup). |
-| `kernels/moe.metal` | Zero-readback sparse MoE pipeline | `moe_router_scores_f16` (16 TGs) -> `moe_router_top8_select_f32` -> fused `moe_gate_up_<fmt>` (SiTU + expert scale) -> `moe_down_<fmt>` (quad-row `Q2_0`) -> `moe_reduce_topk_f32`. |
-| `kernels/attention.metal` | Inkling-2 NoPE + relative bias + sink attention | `prepare_qkvr_and_append_kv_f32` (L2 clip Q/K/R, unit-norm V, log-length scaling, ring/grow KV append) + `decode_attention_f32` (online softmax initialized at sink + banded relative bias + sigmoid gate). |
+| `build.rs` + `src/metal/device.rs` | Shader compilation & pipeline cache | Concatenates all 5 `.metal` files in order (`dequant` -> `ops` -> `moe` -> `attention` -> `prefill`). Tries `xcrun metal` at build time for an AOT `.metallib`; if Xcode's Metal CLI isn't installed (our M2 Air has Command Line Tools only), `MetalDevice::new()` compiles the embedded MSL string at runtime via `newLibraryWithSource` in ~150 ms and pre-warms all `MTLComputePipelineState`s into a `HashMap`. |
+| `src/metal/buffers.rs` | Zero-copy weights, packed arenas, scratch & F16 KV state | `ZeroCopyWeights` (`newBufferWithBytesNoCopy` over `mmap`), `IqGrids` (~32 KB codebook buffer), `F32ArenaBuilder` (norms, convs, biases, clip scales), `F16ArenaBuilder` (routers & loop controllers at half size), `MetalScratch` + `MetalPrefillScratch`, and `MetalState` (40 local `1,088`-slot F16 rings + 8 global `max_ctx` F16 KV caches + 4 short-conv histories per visit). |
+| `src/metal/graph.rs` | 48-visit GPU graph encoder & profiler | `forward_token` and `prefill` encode **all 48 visits + unembed + softcap into ONE `MTLCommandBuffer`** and **ONE `MTLComputeCommandEncoder`**. Also provides `forward_token_traced` (commits per visit for `--check`) plus `profile_token` & `profile_chunk` (hardware `GPUStartTime()`/`GPUEndTime()` timers for `--profile`). |
+| `kernels/dequant.metal` | Decode dequant dot products + dense `matvec_*` + embed | All 15 GGML formats (`F32`..`IQ1_S`) computed on the fly with `dot_row2_*` / `dot_row4_*`, `embed_lookup_iq4_xs`, and 15 `matvec_<fmt>` kernels for Q/K/V/Rel/Gate/Sink/Output/Unembed. |
 | `kernels/ops.metal` | Elementwise, norms, short-convs, AttnRes & loop ctrl | `rmsnorm_f32`, `static_sconv_f32`, `dynamic_sconv_f32`, `attn_res_mix_f32`, `loop_ctrl_down_f16`, `loop_ctrl_apply_f16`, `copy_vec_f32`, `add_inplace_f32`, `softcap_inplace_f32`. |
+| `kernels/moe.metal` | Zero-readback decode MoE pipeline | `moe_router_scores_f16` (16 TGs) -> 32-lane SIMD `moe_router_top8_select_f32` -> fused `moe_gate_up_<fmt>` (SiTU + expert scale) -> `moe_down_<fmt>` (8-lane `Q2_0`) -> `moe_reduce_topk_f32`. |
+| `kernels/attention.metal` | Inkling-2 NoPE + relative bias + sink attention (F16 KV) | `prepare_qkvr_and_append_kv_f32` (L2 clip Q/K/R, unit-norm V, log-length scaling, F16 `half` ring/grow KV append) + `decode_attention_f32` (online softmax initialized at sink + banded relative bias + sigmoid gate). |
+| `kernels/prefill.metal` | Batched 64-token prefill GEMM, grouped MoE & causal attn | `DEFINE_GEMM_SM_KERNEL` (`simdgroup_half8x8` 16×64 GEMM for all 15 formats), zero-atomic `moe_build_buckets_u32`, 4-token register-tiled `moe_gate_up_grp_*` & `moe_down_grp_*` (dual-row `Q2_0`), batched short-convs, and causal `prefill_attention_f32`. |
 
 ### 6.3 Core Metal concepts that make this work on a 16 GB laptop
 
@@ -372,3 +374,85 @@ Instead of running prompt tokens one by one through `forward_token` (re-reading 
 - **What we saw**: Running `--chat --effort 0.0 -n 512` stopped at token 421 right after `Need final only.` inside `<|content_thinking|>` without ever emitting the actual answer.
 - **Root cause**: `StopCriteria::default_for_tokenizer` in `src/chat.rs` had registered `<|end_message|>` (`200010`) as a stop token. In Inkling-2's chat format, `<|end_message|>` closes the **thinking** block before the model starts the answer block (`<|message_model|><|content_text|>...<|end_message|><|content_model_end_sampling|>`).
 - **Fix & verified output**: Removed `<|end_message|>` from default stop tokens so generation stops cleanly on `eos_token_id = 200006` (`<|content_model_end_sampling|>`). Re-running `--chat --effort 0.0` streamed the thinking block, transitioned cleanly into `<|content_text|>`, delivered the complete answer, and stopped naturally at 206 tokens (`20.91 tok/s` GPU prefill, `15.21 tok/s` decode).
+
+---
+
+## Stage 8: Production Features (#1–#3) & Deep-Dive Metal Prefill Optimization (#4)
+
+### 8.1 Turning the engine into a daily driver (#1 REPL, #2 F16 KV, #3 `--serve`)
+
+1. **#1 Interactive Multi-Turn REPL + Thinking Display (`src/main.rs`, `src/chat.rs`)**:
+   - `--repl` keeps a single `MetalModel` + `MetalState` resident in memory, so the ~7.3 s macOS first-commit page-wiring cost is paid **once** on Turn 1 and every follow-up turn prefills only the new `<|message_user|><|content_text|>...<|end_message|>` delta.
+   - `ChatStreamFormatter` strips Inkling-2's control tags and supports `--hide-thinking` (or `/thinking` live in the REPL) and `--raw-tags`. Subtle edge case handled via `pending_tail`: if a turn hits `-n max_tokens` before emitting `<|end_message|>`, the last un-forwarded token + closing `<|end_message|>` are queued onto the next turn's prefill so the KV cache stays aligned with the chat template.
+2. **#2 F16 KV Cache (`src/metal/buffers.rs`, `kernels/attention.metal`, `kernels/prefill.metal`)**:
+   - Converted `kv_k` and `kv_v` from `float` (4 B) to `half` (2 B: `alloc_shared(device, cap * kv_dim * 2)`), casting on write (`half(k_final)`) and widening to `float` on read (`float(kv_k[...])`).
+   - Cuts KV cache memory footprint and attention KV read bandwidth in **half** while keeping full parity (`min_node_cos = 0.999998`, `32/32` greedy token parity).
+3. **#3 Zero-Dependency OpenAI-Compatible HTTP Server (`src/server.rs`)**:
+   - Built directly on `std::net::TcpListener` (zero Tokio/async bloat) with `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (both `"stream": false` JSON and `"stream": true` Server-Sent Events).
+   - `TagRouter` routes `<|content_thinking|>` tokens into OpenAI's `reasoning_content` field and `<|content_text|>` tokens into `content`.
+   - **Prefix KV Cache Reuse**: Tracks `cached_tokens: Vec<u32>`. Whenever a new request's tokenized prompt starts with `cached_tokens` (the common multi-turn chat case), it skips re-prefilling the shared prefix and only runs `model.prefill(&prompt_ids[cached_tokens.len()..], state)`.
+
+### 8.2 Inside `kernels/prefill.metal`: How the Final 46.5 tok/s Kernels Work
+
+Single-token decode is **memory-bandwidth bound** (each weight is multiplied by 1 token, so arithmetic intensity is ~1 FLOP/weight). Multi-token prefill (up to `MAX_PREFILL_CHUNK = 64` tokens) flips the problem: if you load a quantized weight block **once** and multiply it against `T` tokens, you amortize both DRAM traffic and dequantization bit-twiddling by up to `T×`.
+
+*Study topic if you want the theory behind this: **[Roofline Model & Arithmetic Intensity](https://en.wikipedia.org/wiki/Roofline_model)**.*
+
+#### A. Dense Projections (`DEFINE_GEMM_SM_KERNEL` -> `gemm_<fmt>` for all 15 GGML formats)
+- **Problem**: `03_attn_proj_gemm` (Q, K, V, Rel, Gate, Sink, Output projections across 48 visits) reads `1,235.6 MB` of weights per 64-token chunk. Scalar dot loops couldn't keep M2's matrix units busy.
+- **How our 16×64 `simdgroup_half8x8` GEMM works**:
+  - **Grid & Threadgroup**: Grid `(ceil(n_out / 16), ceil(t_len / 64), 1)`, TG `(128, 1, 1)` = **4 SIMD groups**. Each TG computes a **64-token × 16-output-row** tile of `Y = X · W^T`.
+  - **Shared memory tiles (`threadgroup`)**:
+    - `sh_X[64][40]` (`half`): 64 tokens × `BK = 32` input channels (padded to stride **40** instead of 32 to avoid shared-memory bank conflicts when `simdgroup_load` reads columns!).
+    - `sh_W[16][40]` (`half`): 16 output rows × `BK = 32` weights, dequantized on the fly by all 128 threads (`wr = tid >> 3` picks row `0..15`, `wt = tid & 7` picks 4-weight slice `0..7` via `dequant4_<fmt>`).
+    - `sh_C[64][16]` (`float`): staging buffer for coalesced output writes to `y`.
+  - **Hardware Matrix Multiply-Accumulate (MMA)**: Inside each `k0 += 32` step, the 4 SIMD groups split the 64×16 output tile into four **32×8** quadrants (`simd_r = simd_id & 1`, `simd_t = simd_id >> 1`). Each SIMD holds `simdgroup_float8x8 acc[4]` (four 8×8 FP32 accumulators = 32 tokens × 8 rows) and runs `simdgroup_multiply_accumulate(acc[tn], matX, matW, acc[tn])` over `kk = 0, 8, 16, 24` with **zero `simd_sum`s**.
+  - **Result**: `03_attn_proj_gemm` dropped **3.50×** (`730.00 ms` -> **`208.44 ms`**) on 64-token chunks!
+- *Study topics*: **GPU Tiled Matrix Multiplication (GEMM)**, **Shared Memory Bank Conflicts & Padding**, and **Apple Metal `simdgroup_matrix` (Hardware MMA)**.
+
+#### B. Zero-Readback Expert-Grouped MoE (`moe_build_buckets_u32` + `dot_t4_reg_*` + `moe_down_grp_q2_0`)
+- **Problem**: In a 64-token chunk with `top_k = 8`, there are `512` token-to-expert assignments across `128` experts (average **4 tokens per expert**). Running experts per-token would re-read the same expert's weights 4×; copying routing tables back to CPU would stall the GPU 48×.
+- **Step 1 — Zero-atomic GPU bucketing (`moe_build_buckets_u32`)**:
+  - Launches **1 TG of 128 threads** (1 thread per expert `0..127`). All threads load `expert_ids[0..512]` into `tg_eids[512]`, each thread counts how many times its `exp_id` appears (`cnt`), computes its exact output offset via **`simd_prefix_exclusive_sum(cnt)`** + 4-element SIMD-total scan (**zero atomics, 100% deterministic**), and writes packed `(t << 3) | slot` assignments into `exp_assignments`.
+  - *Study topic*: **Parallel Prefix Sum (Warp/SIMD Exclusive Scan)**.
+- **Step 2 — 4-token register-tiled expert kernels (`dot_t4_reg_*`, `dot_t4_reg_gu_*`, `moe_down_grp_q2_0`)**:
+  - Grid `(ceil(rows / rows_per_tg), 128, 1)`. Any expert with `cnt == 0` exits immediately (`if (cnt == 0u) return;`).
+  - Each active expert loads its up-to-64 assigned token offsets into tiny `threadgroup` arrays (`512 B` total — almost zero SRAM overhead, **zero barriers inside the K-loop**, keeping GPU occupancy maxed out).
+  - Each SIMD steps through assigned tokens **4 at a time** (`k0 += 4`), dequantizing each weight block **once** and accumulating into **4 explicit scalar register accumulators (`a0, a1, a2, a3`)** across the entire `b` loop, calling `simd_sum` only **once** per active token at the end.
+  - **Two specialized fast paths**:
+    1. `dot_t4_reg_gu_iq{1_s,2_xxs,2_xs,2_s}` fuses Gate + Up into a single loop over `x`, halving activation loads on the 48 IQ Gate+Up visits.
+    2. `moe_down_grp_q2_0` processes **2 output rows per SIMD (8 rows/TG)** instead of 1, halving `hidden` activation reads across the 45 `Q2_0` MoE Down visits.
+  - *Study topics*: **Register Tiling vs. Shared-Memory Tiling** and **GPU Occupancy vs. Register/SRAM Pressure**.
+
+### 8.3 How We Debugged & Iterated Through 5 Prefill Optimization Attempts
+
+Every change followed the exact same discipline: **hypothesize -> implement -> `--check` (parity gate) -> `--profile -n 2` (64-tok prefill + 1-tok decode stage breakdown) -> keep or revert**. Here is the real experimental log:
+
+| Attempt | What We Changed | 64-tok Prefill (`--profile`) | `03_attn_proj` | Total MoE (`07+08`) | 5-tok GPU Prefill | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| **Attempt 1 (Baseline)** | `dot_t8_*` scalar prefill | `3,034.58 ms` (`21.1 tok/s`) | `614.17 ms` | `2,336.99 ms` | `412.0 ms` (`12.14 tok/s`) | Baseline |
+| **Attempt 2** | `dot_batch_*` (weight-once + TG accumulation) | `1,861.83 ms` (`34.4 tok/s`) | `730.00 ms` ❌ | `1,047.00 ms` ✅ | `241.7 ms` (`20.69 tok/s`) | MoE won 2.2×, but dense GEMM *regressed* |
+| **Attempt 3 (Winner)** | Compile-time-unrolled `simdgroup_half8x8` 16×64 GEMM + 4-token register-tiled grouped MoE + dual-row `Q2_0` | **`1,375.08 ms` (`46.5 tok/s`)** | **`208.44 ms` ✅** | **`1,083.07 ms` ✅** | `306.2 ms` (`16.33 tok/s`) | **2.21× over baseline, 32/32 parity — KEPT** |
+| **Attempt 4** | `simdgroup_half8x8` grouped MoE (11 KB TG SRAM + dynamic `tn < n_tiles`) | `2,786.45 ms` (`23.0 tok/s`) ❌ | `205.04 ms` | `2,495.99 ms` ❌ | `986.3 ms` (`5.07 tok/s`) | Severe MoE regression — reverted |
+| **Attempt 5** | 8-token scalar register-tiled MoE (`dot_t8_reg_*`) + dynamic `tn < n_tiles` in `DEFINE_GEMM_SM_KERNEL` | `1,842.13 ms` (`34.7 tok/s`) ❌ | `553.84 ms` ❌ | `1,199.03 ms` ❌ | `402.9 ms` (`12.41 tok/s`) | Exposed exact compiler spill — restored Attempt 3 |
+
+#### Debugging Case Study #1: Why Attempt 2's `dot_batch_*` regressed dense GEMM (`614 -> 730 ms`)
+- **Symptom**: MoE got 2.2× faster, yet `03_attn_proj_gemm` got **slower** (`614 -> 730 ms`) even though it read 8× fewer weight bytes!
+- **Root cause**: `dot_batch_*` called `simd_sum` *inside* the inner K-block loop and performed read-modify-write updates into threadgroup memory for every token. On dense matrices (where `T = 64` is large), that inner-loop reduction + TG traffic completely dwarfed the weight-read savings.
+- **Solution**: Replaced dense `gemm_*` with hardware `simdgroup_half8x8` MMA (`DEFINE_GEMM_SM_KERNEL`, zero `simd_sum`s) -> `730.00 ms` collapsed to **`208.44 ms` (3.50× faster)**.
+
+#### Debugging Case Study #2: The Hidden Metal Compiler Trap (How Attempt 5 Solved Attempt 4's Mystery)
+- **Mystery**: In Attempt 4, moving MoE to `simdgroup_half8x8` made MoE **2.3× slower** (`1,083 -> 2,496 ms`). Initially, we blamed occupancy (11 KB TG SRAM) and tiny expert buckets (average 4 tokens/expert wasting an 8×8 matrix tile).
+- **The smoking gun in Attempt 5**: To speed up small 5-token prompts, we made ONE seemingly harmless tweak in `DEFINE_GEMM_SM_KERNEL` — changing the compile-time loop bound `for (uint tn = 0u; tn < 4u; ++tn)` to a runtime bound `for (uint tn = 0u; tn < n_tiles; ++tn)` so small prompts wouldn't run all 4 tiles.
+- **What happened**: `03_attn_proj_gemm` on the 64-token chunk (where `n_tiles == 4`, doing the **exact same math**!) instantly jumped **2.7× slower** (`205.04 ms` -> **`553.84 ms`**)!
+- **Why**: `simdgroup_float8x8 acc[4]` is a hardware matrix-register array. When the loop bound `4u` is a **compile-time constant**, Metal's compiler fully unrolls the loop and keeps `acc[0]..acc[3]` in fast GPU registers. The moment `tn < n_tiles` becomes a **runtime variable**, the compiler cannot statically resolve `acc[tn]` to a specific register — so it **spills the entire `acc[4]` array to thread-local stack memory** (slow device-backed scratch RAM) on every `kk` iteration! That exact same dynamic `tn < n_tiles` loop was also inside Attempt 4's MoE kernel.
+- **Second register-budget finding in Attempt 5**: Expanding scalar MoE from 4 tokens (`a0..a3`) to 8 tokens (`a0..a7` / `Float8`) hurt `Q2_0` (`316.13 -> 419.45 ms`) and `NVFP4` (`54.29 -> 73.55 ms`) because 8 simultaneous accumulators + dual-row weight unpacks exceeded Apple M2's fast register file and reduced occupancy. Restoring **Attempt 3** locked in our verified best: **46.5 tok/s** 64-tok prefill (**2.21×** over baseline) and **~16.6 tok/s** decode (~40.1 GB/s).
+- *Study topics*: **Compiler Loop Unrolling & Scalar Replacement of Aggregates (SROA)**, **GPU Register Spilling to Local Memory**, and **Metal Address Spaces (`thread`, `threadgroup`, `device`, `constant`)**.
+
+### 8.4 Quick Study Map (Topics Worth Reading Deeper)
+If you want to go deeper into any of the foundations we used above, these are the exact search terms / textbook topics:
+1. **Unified Memory & Zero-Copy I/O**: POSIX `mmap`, macOS 16 KB VM pages, Metal `MTLResourceStorageModeShared` & `newBufferWithBytesNoCopy`.
+2. **Quantization & Vector Quantization**: Block quantization (`Q8_0`, `Q4_K`), E8 / lattice vector quantization (`IQ1_S`, `IQ2_XXS`), and why `Q8_K` integer dot products (`vdotq_s32` / NEON) beat `f32` dequantization on CPUs.
+3. **GPU Architecture & Memory Hierarchy**: SIMD groups / warps (32 lanes on Apple Silicon), `simd_sum` / `simd_shuffle_xor` / `simd_prefix_exclusive_sum`, coalesced memory access, shared-memory bank conflicts, and the Roofline Model.
+4. **GPU Matrix Kernels & Compiler Behavior**: Tiled GEMM, Apple `simdgroup_matrix` MMA, register tiling, occupancy vs. register pressure, and why dynamic indexing of register arrays causes stack spills.
+5. **Transformer Inference Systems**: Online Softmax (FlashAttention algorithm), Sliding-Window Ring KV Caches, F16 KV Cache quantization, Prefix KV Caching, and Server-Sent Events (SSE).

@@ -86,7 +86,7 @@ impl MetalDevice {
         self.pipeline(moe_down_kernel_name(ty))
     }
 
-    /// Returns the batched 4-token `gemm_*` pipeline for a given `GgmlType`.
+    /// Returns the weight-once batched `gemm_*` pipeline for a given `GgmlType`.
     pub fn gemm_pipeline(&self, ty: GgmlType) -> &ProtocolObject<dyn MTLComputePipelineState> {
         self.pipeline(gemm_kernel_name(ty))
     }
@@ -314,6 +314,7 @@ pub fn gemm_kernel_name(ty: GgmlType) -> &'static str {
         other => panic!("Unsupported Metal gemm GgmlType: {other:?}"),
     }
 }
+
 
 pub fn moe_gate_up_grp_kernel_name(ty: GgmlType) -> &'static str {
     match ty {

@@ -952,7 +952,7 @@ impl<'a> MetalModel<'a> {
                 self.encode_prepare_qkvr(enc, layer, vstate, &prep_p);
                 self.encode_decode_attention(enc, layer, vstate, &dec_p);
             });
-            record("04_attn_core".to_string(), ms_ac, (n_entries * kv_dim * 2 * 4) as u64);
+            record("04_attn_core".to_string(), ms_ac, (n_entries * kv_dim * 2 * 2) as u64);
 
             // Attn output projection
             let ms_ao = run_timed(&|enc| {
@@ -1355,7 +1355,7 @@ impl<'a> MetalModel<'a> {
         }
 
         // Account for KV bytes read by this visit's attention (K + V in f32).
-        let kv_read_bytes = (n_entries * kv_dim * 2 * 4) as u64;
+        let kv_read_bytes = (n_entries * kv_dim * 2 * 2) as u64;
         layer.active_weight_bytes + kv_read_bytes
     }
 
@@ -1997,6 +1997,470 @@ impl<'a> MetalModel<'a> {
         )
     }
 
+    /// Runs a batched prefill chunk (`1..=MAX_PREFILL_CHUNK` tokens) with per-stage GPU timing
+    /// (`GPUStartTime`/`GPUEndTime`), returning `(category_name, gpu_ms, bytes_read, call_count)`.
+    pub fn profile_chunk(
+        &self,
+        token_ids: &[u32],
+        state: &mut MetalState,
+    ) -> Vec<(String, f64, u64, usize)> {
+        use std::collections::BTreeMap;
+
+        let t_len = token_ids.len();
+        assert!(
+            (1..=MAX_PREFILL_CHUNK).contains(&t_len),
+            "profile_chunk expects 1..={MAX_PREFILL_CHUNK} tokens, got {t_len}"
+        );
+
+        let d = self.cfg.embedding_length;
+        let d_bytes = d * 4;
+        let block_elems = t_len * d;
+        let block_bytes = block_elems * 4;
+        let n_heads = self.cfg.head_count[0];
+        let n_kv = self.cfg.head_count_kv[0];
+        let head_dim = self.cfg.head_dim;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let rel_dim = n_heads * self.cfg.relative_length;
+        let dyn_len = n_kv * self.cfg.shortconv_l_cache;
+        let n_experts = self.cfg.expert_count;
+        let top_k = self.cfg.expert_used_count;
+        let ffn_dim = self.cfg.expert_ffn_length;
+        let schedule = self.cfg.execution_schedule();
+        let ps = &self.prefill_scratch;
+        let tile_passes: u64 = 1;
+
+        let gpu_embed = self.token_embd.ty == GgmlType::IQ4XS;
+        if gpu_embed {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    token_ids.as_ptr(),
+                    ps.token_ids.contents().as_ptr() as *mut u32,
+                    t_len,
+                );
+            }
+        } else {
+            let mut row = vec![0.0f32; d];
+            let slice = &self.mmap.as_bytes()
+                [self.token_embd.offset..self.token_embd.offset + self.token_embd.byte_len];
+            let dst_base = ps.embd_raw.contents().as_ptr() as *mut f32;
+            for (t, &tid) in token_ids.iter().enumerate() {
+                quant::read_row_f32(self.token_embd.ty, slice, d, tid as usize, &mut row);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(row.as_ptr(), dst_base.add(t * d), d);
+                }
+            }
+        }
+
+        let mut acc: BTreeMap<String, (f64, u64, usize)> = BTreeMap::new();
+        let mut record = |cat: String, ms: f64, bytes: u64| {
+            let e = acc.entry(cat).or_insert((0.0, 0, 0));
+            e.0 += ms;
+            e.1 += bytes;
+            e.2 += 1;
+        };
+        let run_timed = |f: &dyn Fn(&ProtocolObject<dyn MTLComputeCommandEncoder>)| -> f64 {
+            let cmd = self.dev.queue.commandBuffer().unwrap();
+            let enc = cmd.computeCommandEncoder().unwrap();
+            f(&enc);
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            let s = cmd.GPUStartTime();
+            let e = cmd.GPUEndTime();
+            if e > s { (e - s) * 1000.0 } else { 0.0 }
+        };
+
+        // 0. Batched embedding + norm
+        let emb_ms = run_timed(&|enc| {
+            if gpu_embed {
+                self.encode_embed_batch_iq4_xs(enc, t_len);
+            }
+            self.encode_rmsnorm_batch(enc, &ps.embd_raw, self.token_embd_norm, &ps.bank, d, t_len);
+        });
+        record(
+            "00_embed".to_string(),
+            emb_ms,
+            (t_len * quant::row_byte_len(self.token_embd.ty, d)) as u64,
+        );
+
+        let mut n_blocks: usize = 1;
+        let mut has_partial = false;
+
+        for (visit_idx, &(phys_l, pass_idx)) in schedule.iter().enumerate() {
+            let layer = &self.layers[phys_l];
+            let vstate = &state.visits[visit_idx];
+
+            // A. Loop reset + AttnRes
+            let ms_a = run_timed(&|enc| {
+                if phys_l == self.cfg.loop_start && pass_idx > 0 {
+                    self.encode_copy_vec(enc, &ps.cur_pass_block0, 0, &ps.prev_pass_blocks, 0, block_elems);
+                    self.encode_copy_vec(enc, &ps.bank, n_blocks * block_bytes, &ps.prev_pass_blocks, block_bytes, block_elems);
+                    self.encode_copy_vec(enc, &ps.prelude_bank, 0, &ps.bank, 0, 2 * block_elems);
+                }
+                let bank_count = if phys_l == self.cfg.loop_start && pass_idx > 0 {
+                    2
+                } else {
+                    n_blocks + usize::from(has_partial)
+                };
+                if phys_l == 0 {
+                    self.encode_copy_vec(enc, &ps.bank, 0, &ps.h_q, 0, block_elems);
+                    self.encode_copy_vec(enc, &ps.bank, 0, &ps.h_k, 0, block_elems);
+                    self.encode_copy_vec(enc, &ps.bank, 0, &ps.h_v, 0, block_elems);
+                } else if layer.is_local {
+                    let rq = layer.attn_res_query.unwrap();
+                    self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count, rq, 0, &ps.h_q, t_len);
+                    self.encode_copy_vec(enc, &ps.h_q, 0, &ps.h_k, 0, block_elems);
+                    self.encode_copy_vec(enc, &ps.h_q, 0, &ps.h_v, 0, block_elems);
+                } else {
+                    let rq = layer.attn_res_query.unwrap();
+                    self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count, rq, 0, &ps.h_q, t_len);
+                    self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count, rq, d_bytes, &ps.h_k, t_len);
+                    self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count, rq, 2 * d_bytes, &ps.h_v, t_len);
+                }
+            });
+            if phys_l == self.cfg.loop_start && pass_idx > 0 {
+                n_blocks = 1;
+                has_partial = true;
+            }
+            record("01_attn_res_norm".to_string(), ms_a, 0);
+
+            // B. Loop controllers (Q, K, V)
+            if pass_idx > 0 {
+                if let Some(lc) = &layer.loop_ctrl {
+                    let ms_lc = run_timed(&|enc| {
+                        self.encode_attn_res_mix_batch(enc, &ps.prev_pass_blocks, 2, lc.msg_query, d_bytes, &ps.msg_buf, t_len);
+                        self.encode_loop_ctrl_batch(enc, &ps.h_k, &ps.msg_buf, lc.k_down, lc.k_forget, lc.k_gain, t_len);
+
+                        self.encode_attn_res_mix_batch(enc, &ps.prev_pass_blocks, 2, lc.msg_query, 2 * d_bytes, &ps.msg_buf, t_len);
+                        self.encode_loop_ctrl_batch(enc, &ps.h_v, &ps.msg_buf, lc.v_down, lc.v_forget, lc.v_gain, t_len);
+
+                        self.encode_attn_res_mix_batch(enc, &ps.prev_pass_blocks, 2, lc.msg_query, 0, &ps.msg_buf, t_len);
+                        self.encode_loop_ctrl_batch(enc, &ps.h_q, &ps.msg_buf, lc.q_down, lc.q_forget, lc.q_gain, t_len);
+                    });
+                    let lc_bytes = (lc.k_down.byte_len() + lc.k_forget.byte_len() + lc.k_gain.byte_len()
+                        + lc.v_down.byte_len() + lc.v_forget.byte_len() + lc.v_gain.byte_len()
+                        + lc.q_down.byte_len() + lc.q_forget.byte_len() + lc.q_gain.byte_len()) as u64
+                        * t_len as u64;
+                    record("02_loop_ctrl".to_string(), ms_lc, lc_bytes);
+                }
+            }
+
+            // C. Pre-attn RMSNorm
+            let ms_norm = run_timed(&|enc| {
+                if layer.is_local {
+                    let wn = layer.attn_norm.unwrap();
+                    self.encode_rmsnorm_batch(enc, &ps.h_q, wn, &ps.x_q, d, t_len);
+                    if pass_idx == 0 {
+                        self.encode_copy_vec(enc, &ps.x_q, 0, &ps.x_k, 0, block_elems);
+                        self.encode_copy_vec(enc, &ps.x_q, 0, &ps.x_v, 0, block_elems);
+                    } else {
+                        self.encode_rmsnorm_batch(enc, &ps.h_k, wn, &ps.x_k, d, t_len);
+                        self.encode_rmsnorm_batch(enc, &ps.h_v, wn, &ps.x_v, d, t_len);
+                    }
+                } else {
+                    self.encode_rmsnorm_batch(enc, &ps.h_q, layer.attn_q_inp_norm.unwrap(), &ps.x_q, d, t_len);
+                    self.encode_rmsnorm_batch(enc, &ps.h_k, layer.attn_k_inp_norm.unwrap(), &ps.x_k, d, t_len);
+                    self.encode_rmsnorm_batch(enc, &ps.h_v, layer.attn_v_inp_norm.unwrap(), &ps.x_v, d, t_len);
+                }
+            });
+            record("01_attn_res_norm".to_string(), ms_norm, 0);
+
+            // D. Attention projections (GEMM)
+            let ms_ap = run_timed(&|enc| {
+                self.encode_gemm(enc, layer.attn_q, &ps.x_q, &ps.q, d, q_dim, t_len);
+                self.encode_gemm(enc, layer.attn_k, &ps.x_k, &ps.k_raw, d, kv_dim, t_len);
+                self.encode_gemm(enc, layer.attn_v, &ps.x_v, &ps.v_raw, d, kv_dim, t_len);
+                self.encode_gemm(enc, layer.attn_rel, &ps.x_q, &ps.r, d, rel_dim, t_len);
+                self.encode_gemm(enc, layer.attn_gate, &ps.x_q, &ps.gate, d, q_dim, t_len);
+                self.encode_gemm(enc, layer.attn_sink, &ps.x_q, &ps.sink, d, n_heads, t_len);
+                if !layer.is_local {
+                    self.encode_gemm(enc, layer.attn_k_conv_proj.unwrap(), &ps.x_k, &ps.dyn_k, d, dyn_len, t_len);
+                    self.encode_gemm(enc, layer.attn_v_conv_proj.unwrap(), &ps.x_v, &ps.dyn_v, d, dyn_len, t_len);
+                }
+            });
+            let mut ap_bytes = (layer.attn_q.byte_len + layer.attn_k.byte_len + layer.attn_v.byte_len
+                + layer.attn_rel.byte_len + layer.attn_gate.byte_len + layer.attn_sink.byte_len) as u64;
+            if let Some(ref kp) = layer.attn_k_conv_proj { ap_bytes += kp.byte_len as u64; }
+            if let Some(ref vp) = layer.attn_v_conv_proj { ap_bytes += vp.byte_len as u64; }
+            record("03_attn_proj_gemm".to_string(), ms_ap, ap_bytes * tile_passes);
+
+            // E1. Short convolutions (K/V)
+            let ms_sc = run_timed(&|enc| {
+                if layer.is_local {
+                    self.encode_static_sconv_batch(enc, &ps.k_raw, layer.attn_k_conv, &vstate.k_sconv_hist, &ps.k, kv_dim, t_len);
+                    self.encode_static_sconv_batch(enc, &ps.v_raw, layer.attn_v_conv, &vstate.v_sconv_hist, &ps.v, kv_dim, t_len);
+                } else {
+                    self.encode_dynamic_sconv_batch(enc, &ps.k_raw, layer.attn_k_conv, &ps.dyn_k, &vstate.k_sconv_hist, &ps.k, kv_dim, t_len);
+                    self.encode_dynamic_sconv_batch(enc, &ps.v_raw, layer.attn_v_conv, &ps.dyn_v, &vstate.v_sconv_hist, &ps.v, kv_dim, t_len);
+                }
+            });
+            record("04_sconv_kv".to_string(), ms_sc, (t_len * kv_dim * 2 * 4) as u64);
+
+            // E2. Prepare QKVR + Prefill attention
+            let prep_p = BatchPrepAttnParams {
+                n_heads: n_heads as u32,
+                n_kv_heads: n_kv as u32,
+                head_dim: head_dim as u32,
+                d_rel: self.cfg.relative_length as u32,
+                is_local: u32::from(layer.is_local),
+                sliding_window: self.cfg.sliding_window as u32,
+                kv_cap: vstate.cap as u32,
+                pos_start: state.pos as u32,
+                t_len: t_len as u32,
+                log_scale_floor: self.cfg.log_scale_floor as u32,
+                qk_clip: self.cfg.qk_clip,
+                rel_clip: self.cfg.relative_clip,
+                rms_norm_eps: self.cfg.rms_norm_eps,
+                log_scale_alpha: self.cfg.log_scale_alpha,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let n_entries = if layer.is_local {
+                (state.pos + t_len).min(vstate.cap)
+            } else {
+                state.pos + t_len
+            };
+            let attn_p = PrefillAttnParams {
+                n_heads: n_heads as u32,
+                n_kv_heads: n_kv as u32,
+                head_dim: head_dim as u32,
+                d_rel: self.cfg.relative_length as u32,
+                rel_extent: self.cfg.relative_extent as u32,
+                is_local: u32::from(layer.is_local),
+                sliding_window: self.cfg.sliding_window as u32,
+                pos_start: state.pos as u32,
+                t_len: t_len as u32,
+                n_entries: n_entries as u32,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let ms_ac = run_timed(&|enc| {
+                self.encode_prepare_qkvr_batch(enc, layer, vstate, &prep_p);
+                self.encode_prefill_attention(enc, layer, vstate, &attn_p);
+            });
+            record("05_attn_core".to_string(), ms_ac, (t_len * n_entries * kv_dim * 2 * 2) as u64);
+
+            // Attn output GEMM
+            let ms_ao = run_timed(&|enc| {
+                self.encode_gemm(enc, layer.attn_output, &ps.attn_out_heads, &ps.attn_proj, q_dim, d, t_len);
+            });
+            record("03_attn_proj_gemm".to_string(), ms_ao, layer.attn_output.byte_len as u64 * tile_passes);
+
+            // F. Post-attn conv + bank update + FFN AttnRes
+            let ms_post1 = run_timed(&|enc| {
+                let mut nb = n_blocks;
+                let mut hp = has_partial;
+                if phys_l > 0 && phys_l % self.cfg.attn_res_block_size == 0 {
+                    if phys_l == self.cfg.loop_start + self.cfg.attn_res_block_size {
+                        self.encode_copy_vec(enc, &ps.bank, nb * block_bytes, &ps.cur_pass_block0, 0, block_elems);
+                    }
+                    if hp { nb += 1; hp = false; }
+                }
+                self.encode_static_sconv_batch(enc, &ps.attn_proj, layer.attn_post_conv, &vstate.attn_post_hist, &ps.attn_conv_out, d, t_len);
+                let partial_off = nb * block_bytes;
+                if hp {
+                    self.encode_add_inplace(enc, &ps.bank, partial_off, &ps.attn_conv_out, block_elems);
+                } else {
+                    self.encode_copy_vec(enc, &ps.attn_conv_out, 0, &ps.bank, partial_off, block_elems);
+                    hp = true;
+                }
+                self.encode_attn_res_mix_batch(enc, &ps.bank, nb + usize::from(hp), layer.ffn_res_query, 0, &ps.h_ffn, t_len);
+            });
+            if phys_l > 0 && phys_l % self.cfg.attn_res_block_size == 0 && has_partial {
+                n_blocks += 1;
+                has_partial = false;
+            }
+            if !has_partial { has_partial = true; }
+            record("10_post_conv_small".to_string(), ms_post1, 0);
+
+            // FFN loop controller
+            if pass_idx > 0 {
+                if let Some(lc) = &layer.loop_ctrl {
+                    let ms_lc = run_timed(&|enc| {
+                        self.encode_attn_res_mix_batch(enc, &ps.prev_pass_blocks, 2, lc.msg_query, 3 * d_bytes, &ps.msg_buf, t_len);
+                        self.encode_loop_ctrl_batch(enc, &ps.h_ffn, &ps.msg_buf, lc.ffn_down, lc.ffn_forget, lc.ffn_gain, t_len);
+                    });
+                    let lc_bytes = (lc.ffn_down.byte_len() + lc.ffn_forget.byte_len() + lc.ffn_gain.byte_len()) as u64
+                        * t_len as u64;
+                    record("02_loop_ctrl".to_string(), ms_lc, lc_bytes);
+                }
+            }
+
+            // G1. FFN norm + MoE router + bucketing
+            let rp = BatchMoeRouterParams {
+                d_model: d as u32,
+                n_experts: n_experts as u32,
+                top_k: top_k as u32,
+                t_len: t_len as u32,
+                route_scale: self.cfg.expert_weights_scale,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let ms_rt = run_timed(&|enc| {
+                self.encode_rmsnorm_batch(enc, &ps.h_ffn, layer.ffn_norm, &ps.x_ffn, d, t_len);
+                enc.setComputePipelineState(self.dev.pipeline("moe_router_scores_batch_f16"));
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&*ps.x_ffn), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&*self.f16_arena), layer.ffn_gate_inp.offset, 1);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.router_logits), 0, 2);
+                    set_bytes(enc, &rp, 3);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize { width: n_experts.div_ceil(8), height: t_len, depth: 1 },
+                    size1d(128),
+                );
+                enc.setComputePipelineState(self.dev.pipeline("moe_router_top8_batch_f32"));
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&*ps.router_logits), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), layer.exp_probs_b.offset, 1);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.expert_ids), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.expert_weights), 0, 3);
+                    set_bytes(enc, &rp, 4);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(t_len), size1d(32));
+                enc.setComputePipelineState(self.dev.pipeline("moe_build_buckets_u32"));
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&*ps.expert_ids), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_counts), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_offsets), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_assignments), 0, 3);
+                    set_bytes(enc, &rp, 4);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(1), size1d(128));
+            });
+            record("06_moe_router_bucket".to_string(), ms_rt, layer.ffn_gate_inp.byte_len() as u64 * t_len as u64);
+
+            // Read actual active experts from exp_counts (each active expert's weights are read ONCE!)
+            let exp_counts = MetalScratch::read_f32(&ps.exp_counts, n_experts);
+            let mut active_expert_passes: u64 = 0;
+            for &raw_f in &exp_counts {
+                if raw_f.to_bits() > 0 {
+                    active_expert_passes += 1;
+                }
+            }
+
+            // G2. Expert-grouped MoE gate_up
+            let gu_w = layer.ffn_gate_up_exps;
+            let gu_bytes = active_expert_passes * (2 * ffn_dim * quant::row_byte_len(gu_w.ty, d)) as u64;
+            let ms_gu = run_timed(&|enc| {
+                let gup = MoeGateUpParams {
+                    d_model: d as u32,
+                    ffn_dim: ffn_dim as u32,
+                    row_bytes: quant::row_byte_len(gu_w.ty, d) as u32,
+                    has_scale: u32::from(layer.ffn_gate_up_scale.is_some()),
+                    situ_beta: self.cfg.situ_beta,
+                    situ_linear_beta: self.cfg.situ_linear_beta,
+                };
+                enc.setComputePipelineState(self.dev.moe_gate_up_grp_pipeline(gu_w.ty));
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&*self.weights.buffers[gu_w.buf_idx]), gu_w.offset, 0);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.x_ffn), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_counts), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_offsets), 0, 3);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_assignments), 0, 4);
+                    if let Some(sc) = layer.ffn_gate_up_scale {
+                        enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), sc.offset, 5);
+                    } else {
+                        enc.setBuffer_offset_atIndex(Some(&*self.scratch.dummy_f32), 0, 5);
+                    }
+                    enc.setBuffer_offset_atIndex(Some(&*ps.moe_hidden), 0, 6);
+                    enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 7);
+                    set_bytes(enc, &gup, 8);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize { width: ffn_dim.div_ceil(4), height: n_experts, depth: 1 },
+                    size1d(128),
+                );
+            });
+            record(format!("07_moe_gu_grp_{:?}", gu_w.ty), ms_gu, gu_bytes);
+
+            // G3. Expert-grouped MoE down
+            let dn_w = layer.ffn_down_exps;
+            let dn_bytes = active_expert_passes * (d * quant::row_byte_len(dn_w.ty, ffn_dim)) as u64;
+            let ms_dn = run_timed(&|enc| {
+                let dnp = MoeDownParams {
+                    d_model: d as u32,
+                    ffn_dim: ffn_dim as u32,
+                    row_bytes: quant::row_byte_len(dn_w.ty, ffn_dim) as u32,
+                    has_scale: u32::from(layer.ffn_down_scale.is_some()),
+                };
+                enc.setComputePipelineState(self.dev.moe_down_grp_pipeline(dn_w.ty));
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&*self.weights.buffers[dn_w.buf_idx]), dn_w.offset, 0);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.moe_hidden), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_counts), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_offsets), 0, 3);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.exp_assignments), 0, 4);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.expert_weights), 0, 5);
+                    if let Some(sc) = layer.ffn_down_scale {
+                        enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), sc.offset, 6);
+                    } else {
+                        enc.setBuffer_offset_atIndex(Some(&*self.scratch.dummy_f32), 0, 6);
+                    }
+                    enc.setBuffer_offset_atIndex(Some(&*ps.moe_partials), 0, 7);
+                    enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 8);
+                    set_bytes(enc, &dnp, 9);
+                }
+                let rows_per_tg = if dn_w.ty == GgmlType::Q2_0 { 8 } else { 4 };
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize { width: d.div_ceil(rows_per_tg), height: n_experts, depth: 1 },
+                    size1d(128),
+                );
+            });
+            record(format!("08_moe_dn_grp_{:?}", dn_w.ty), ms_dn, dn_bytes);
+
+            // G4. MoE reduce
+            let ms_red = run_timed(&|enc| {
+                let red_p = BatchMoeReduceParams {
+                    d_model: d as u32,
+                    top_k: top_k as u32,
+                    t_len: t_len as u32,
+                    _pad: 0,
+                };
+                enc.setComputePipelineState(self.dev.pipeline("moe_reduce_topk_batch_f32"));
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&*ps.moe_partials), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&*ps.moe_out), 0, 1);
+                    set_bytes(enc, &red_p, 2);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize { width: d.div_ceil(256), height: t_len, depth: 1 },
+                    size1d(256),
+                );
+            });
+            record("09_moe_reduce".to_string(), ms_red, 0);
+
+            // Post-FFN conv + bank add + prelude snapshot
+            let partial_off = n_blocks * block_bytes;
+            let ms_post2 = run_timed(&|enc| {
+                self.encode_static_sconv_batch(enc, &ps.moe_out, layer.ffn_post_conv, &vstate.ffn_post_hist, &ps.ffn_conv_out, d, t_len);
+                self.encode_add_inplace(enc, &ps.bank, partial_off, &ps.ffn_conv_out, block_elems);
+                if phys_l == self.cfg.loop_start - 1 {
+                    self.encode_copy_vec(enc, &ps.bank, 0, &ps.prelude_bank, 0, 2 * block_elems);
+                }
+            });
+            record("10_post_conv_small".to_string(), ms_post2, 0);
+        }
+
+        // Unembed (last token only)
+        let ms_un = run_timed(&|enc| {
+            let count = n_blocks + usize::from(has_partial);
+            self.encode_attn_res_mix_batch(enc, &ps.bank, count, self.output_res_query, 0, &ps.h_final, t_len);
+            let last_tok_byte_off = (t_len - 1) * d * 4;
+            self.encode_rmsnorm(enc, &ps.h_final, last_tok_byte_off, self.output_norm, &self.scratch.x_final, 0, d);
+            self.encode_matvec(enc, self.output_weight, &self.scratch.x_final, &self.scratch.logits, d, self.cfg.vocab_size_unpadded);
+            if self.cfg.final_logit_softcapping > 0.0 {
+                self.encode_softcap(enc, &self.scratch.logits, self.cfg.vocab_size_unpadded, self.cfg.final_logit_softcapping);
+            }
+        });
+        record(format!("11_unembed_{:?}", self.output_weight.ty), ms_un, self.output_weight.byte_len as u64);
+
+        state.pos += t_len;
+        acc.into_iter().map(|(k, (ms, b, c))| (k, ms, b, c)).collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_visit_batch(
         &self,
@@ -2213,8 +2677,8 @@ impl<'a> MetalModel<'a> {
             self.encode_copy_vec(enc, &ps.bank, 0, &ps.prelude_bank, 0, 2 * block_elems);
         }
 
-        let kv_read_bytes = (t_len * n_entries * kv_dim * 2 * 4) as u64;
-        layer.active_weight_bytes * t_len.div_ceil(4) as u64 + kv_read_bytes
+        let kv_read_bytes = (t_len * n_entries * kv_dim * 2 * 2) as u64;
+        layer.active_weight_bytes + kv_read_bytes
     }
 
     fn encode_embed_batch_iq4_xs(
@@ -2270,7 +2734,8 @@ impl<'a> MetalModel<'a> {
             row_bytes: row_bytes as u32,
             t_len: t_len as u32,
         };
-        enc.setComputePipelineState(self.dev.gemm_pipeline(w.ty));
+        let pso = self.dev.gemm_pipeline(w.ty);
+        enc.setComputePipelineState(pso);
         unsafe {
             enc.setBuffer_offset_atIndex(Some(&*self.weights.buffers[w.buf_idx]), w.offset, 0);
             enc.setBuffer_offset_atIndex(Some(&**x), 0, 1);
@@ -2280,8 +2745,8 @@ impl<'a> MetalModel<'a> {
         }
         enc.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
-                width: n_out.div_ceil(4),
-                height: t_len.div_ceil(4),
+                width: n_out.div_ceil(16),
+                height: t_len.div_ceil(64),
                 depth: 1,
             },
             size1d(128),
@@ -2582,7 +3047,7 @@ impl<'a> MetalModel<'a> {
         }
         enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(1), size1d(128));
 
-        // 2. Expert-grouped Gate+Up + SiTU (reads each active expert's weights ONCE per 4 tokens)
+        // 2. Expert-grouped Gate+Up + SiTU (8-token register-tiled, 512 B TG SRAM, zero K-barriers)
         let gu_w = layer.ffn_gate_up_exps;
         let gup = MoeGateUpParams {
             d_model: d as u32,
@@ -2642,9 +3107,10 @@ impl<'a> MetalModel<'a> {
             enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 8);
             set_bytes(enc, &dnp, 9);
         }
+        let rows_per_tg = if dn_w.ty == GgmlType::Q2_0 { 8 } else { 4 };
         enc.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
-                width: d.div_ceil(4),
+                width: d.div_ceil(rows_per_tg),
                 height: n_experts,
                 depth: 1,
             },

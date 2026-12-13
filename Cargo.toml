@@ -11,6 +11,9 @@ description = "Custom Rust inference engine for Inkling-2-Mini (inkling2_loop) o
 rayon = "1"
 # Renders HuggingFace Jinja2 `tokenizer.chat_template` metadata from GGUF.
 minijinja = { version = "2", features = ["builtins", "json", "loader", "macros"] }
+# JSON serialization for OpenAI-compatible `--serve` HTTP API.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

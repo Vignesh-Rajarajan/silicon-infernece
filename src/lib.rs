@@ -15,4 +15,6 @@ pub mod model;
 pub mod ops;
 pub mod quant;
 pub mod sampler;
+#[cfg(target_os = "macos")]
+pub mod server;
 pub mod tokenizer;
