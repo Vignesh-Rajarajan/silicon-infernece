@@ -14,12 +14,16 @@ struct PrepAttnParams {
     uint  d_rel;           // 16
     uint  is_local;
     uint  sliding_window;  // 1024
+    uint  kv_cap;          // sliding_window + MAX_PREFILL_CHUNK for local, max_ctx for global
     uint  pos;
     uint  log_scale_floor; // 8192
     float qk_clip;
     float rel_clip;
     float rms_norm_eps;
     float log_scale_alpha;
+    uint  _pad0;
+    uint  _pad1;
+    uint  _pad2;
 };
 
 // Grid: (n_heads + n_kv_heads, 1, 1), TG: (128, 1, 1) = 4 SIMD groups.
@@ -85,7 +89,7 @@ kernel void prepare_qkvr_and_append_kv_f32(
         uint kh = tg_id - p.n_heads;
         uint kv_dim = p.n_kv_heads * p.head_dim;
         uint off = kh * p.head_dim + tid;
-        uint slot = (p.is_local != 0u) ? (p.pos % p.sliding_window) : p.pos;
+        uint slot = (p.is_local != 0u) ? (p.pos % p.kv_cap) : p.pos;
 
         // 1. L2-clip K (no learned scale)
         float kv = k[off];

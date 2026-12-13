@@ -13,6 +13,7 @@ const KERNEL_FILES: &[&str] = &[
     "kernels/ops.metal",
     "kernels/moe.metal",
     "kernels/attention.metal",
+    "kernels/prefill.metal",
 ];
 
 fn main() {

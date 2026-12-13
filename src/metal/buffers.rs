@@ -25,6 +25,9 @@ use crate::quant::grids::{
 
 const PAGE_SIZE: usize = 16384; // Apple Silicon VM page size (16 KB)
 
+/// Maximum tokens processed per batched prefill chunk (~24 MB scratch).
+pub const MAX_PREFILL_CHUNK: usize = 64;
+
 pub type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 /// Exact layout match for `struct IqGrids` in `kernels/dequant.metal`.
@@ -463,6 +466,120 @@ impl MetalScratch {
     }
 }
 
+/// Reusable GPU scratch buffers for batched/chunked prefill (up to `MAX_PREFILL_CHUNK` tokens).
+pub struct MetalPrefillScratch {
+    pub token_ids: MtlBuf,       // u32 * T
+    pub embd_raw: MtlBuf,        // f32 * (T * d_model)
+    pub bank: MtlBuf,            // f32 * (6 * T * d_model)
+    pub prelude_bank: MtlBuf,    // f32 * (2 * T * d_model)
+    pub prev_pass_blocks: MtlBuf,// f32 * (2 * T * d_model)
+    pub cur_pass_block0: MtlBuf, // f32 * (T * d_model)
+
+    pub h_q: MtlBuf,
+    pub h_k: MtlBuf,
+    pub h_v: MtlBuf,
+    pub x_q: MtlBuf,
+    pub x_k: MtlBuf,
+    pub x_v: MtlBuf,
+    pub msg_buf: MtlBuf,
+    pub loop_z: MtlBuf,
+
+    pub q: MtlBuf,
+    pub k_raw: MtlBuf,
+    pub v_raw: MtlBuf,
+    pub k: MtlBuf,
+    pub v: MtlBuf,
+    pub r: MtlBuf,
+    pub gate: MtlBuf,
+    pub sink: MtlBuf,
+    pub dyn_k: MtlBuf,
+    pub dyn_v: MtlBuf,
+    pub attn_out_heads: MtlBuf,
+    pub attn_proj: MtlBuf,
+    pub attn_conv_out: MtlBuf,
+
+    pub h_ffn: MtlBuf,
+    pub x_ffn: MtlBuf,
+    pub router_logits: MtlBuf,   // f32 * (T * n_experts)
+    pub expert_ids: MtlBuf,      // u32 * (T * top_k)
+    pub expert_weights: MtlBuf,  // f32 * (T * top_k)
+    pub exp_counts: MtlBuf,      // u32 * n_experts
+    pub exp_offsets: MtlBuf,     // u32 * n_experts
+    pub exp_assignments: MtlBuf, // u32 * (T * top_k)
+    pub moe_hidden: MtlBuf,      // f32 * (T * top_k * ffn_dim)
+    pub moe_partials: MtlBuf,    // f32 * (T * top_k * d_model)
+    pub moe_out: MtlBuf,         // f32 * (T * d_model)
+    pub ffn_conv_out: MtlBuf,    // f32 * (T * d_model)
+
+    pub h_final: MtlBuf,         // f32 * (T * d_model)
+}
+
+impl MetalPrefillScratch {
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>, cfg: &Inkling2Config) -> io::Result<Self> {
+        let t = MAX_PREFILL_CHUNK;
+        let d = cfg.embedding_length;
+        let n_heads = cfg.head_count[0];
+        let n_kv = cfg.head_count_kv[0];
+        let head_dim = cfg.head_dim;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let rel_dim = n_heads * cfg.relative_length;
+        let top_k = cfg.expert_used_count;
+        let ffn_dim = cfg.expert_ffn_length;
+        let dyn_len = n_kv * cfg.shortconv_l_cache;
+
+        let f32_buf = |n: usize| alloc_shared(device, n * 4);
+        let u32_buf = |n: usize| alloc_shared(device, n * 4);
+
+        Ok(Self {
+            token_ids: u32_buf(t)?,
+            embd_raw: f32_buf(t * d)?,
+            bank: f32_buf(6 * t * d)?,
+            prelude_bank: f32_buf(2 * t * d)?,
+            prev_pass_blocks: f32_buf(2 * t * d)?,
+            cur_pass_block0: f32_buf(t * d)?,
+
+            h_q: f32_buf(t * d)?,
+            h_k: f32_buf(t * d)?,
+            h_v: f32_buf(t * d)?,
+            x_q: f32_buf(t * d)?,
+            x_k: f32_buf(t * d)?,
+            x_v: f32_buf(t * d)?,
+            msg_buf: f32_buf(t * d)?,
+            loop_z: f32_buf(t * cfg.loop_gate_rank)?,
+
+            q: f32_buf(t * q_dim)?,
+            k_raw: f32_buf(t * kv_dim)?,
+            v_raw: f32_buf(t * kv_dim)?,
+            k: f32_buf(t * kv_dim)?,
+            v: f32_buf(t * kv_dim)?,
+            r: f32_buf(t * rel_dim)?,
+            gate: f32_buf(t * q_dim)?,
+            sink: f32_buf(t * n_heads)?,
+            dyn_k: f32_buf(t * dyn_len)?,
+            dyn_v: f32_buf(t * dyn_len)?,
+            attn_out_heads: f32_buf(t * q_dim)?,
+            attn_proj: f32_buf(t * d)?,
+            attn_conv_out: f32_buf(t * d)?,
+
+            h_ffn: f32_buf(t * d)?,
+            x_ffn: f32_buf(t * d)?,
+            router_logits: f32_buf(t * cfg.expert_count)?,
+            expert_ids: u32_buf(t * top_k)?,
+            expert_weights: f32_buf(t * top_k)?,
+            exp_counts: u32_buf(cfg.expert_count)?,
+            exp_offsets: u32_buf(cfg.expert_count)?,
+            exp_assignments: u32_buf(t * top_k)?,
+            moe_hidden: f32_buf(t * top_k * ffn_dim)?,
+            moe_partials: f32_buf(t * top_k * d)?,
+            moe_out: f32_buf(t * d)?,
+            ffn_conv_out: f32_buf(t * d)?,
+
+            h_final: f32_buf(t * d)?,
+        })
+    }
+}
+
 /// Per-visit GPU KV cache + 4 short-conv history buffers (one per logical visit 0..48).
 pub struct MetalVisitState {
     pub is_local: bool,
@@ -486,8 +603,10 @@ impl MetalVisitState {
         is_local: bool,
         max_ctx: usize,
     ) -> io::Result<Self> {
+        // Extra MAX_PREFILL_CHUNK slots prevent a chunk append from overwriting
+        // entries still inside an earlier token's 1,024-token sliding window.
         let cap = if is_local {
-            cfg.sliding_window
+            cfg.sliding_window + MAX_PREFILL_CHUNK
         } else {
             max_ctx
         };

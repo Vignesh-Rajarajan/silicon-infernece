@@ -131,17 +131,17 @@ pub struct StopCriteria {
 impl StopCriteria {
     /// Default stop criteria for Inkling-2:
     /// - `eos_token_id` (`200006` `<|content_model_end_sampling|>`)
-    /// - `<|end_message|>` (`200010`, looked up from tokenizer vocabulary)
+    /// - `eot_token_id` if present and distinct from `<|end_message|>`
     /// - Plus any user-supplied stop strings.
+    ///
+    /// Note: `<|end_message|>` (`200010`) is intentionally NOT a stop token because Inkling-2
+    /// emits `<|message_model|><|content_thinking|>...<|end_message|>` before starting the
+    /// final answer `<|message_model|><|content_text|>...<|end_message|><|content_model_end_sampling|>`.
     pub fn default_for_tokenizer(tok: &Tokenizer, stop_strings: Vec<String>) -> Self {
         let mut stop_token_ids = vec![tok.eos_token_id];
-        if tok.eot_token_id != tok.eos_token_id {
+        let end_msg_id = tok.token_id("<|end_message|>");
+        if tok.eot_token_id != tok.eos_token_id && Some(tok.eot_token_id) != end_msg_id {
             stop_token_ids.push(tok.eot_token_id);
-        }
-        if let Some(end_msg_id) = tok.token_id("<|end_message|>") {
-            if !stop_token_ids.contains(&end_msg_id) {
-                stop_token_ids.push(end_msg_id);
-            }
         }
         Self {
             stop_token_ids,

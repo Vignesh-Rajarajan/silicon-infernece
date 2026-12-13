@@ -421,23 +421,41 @@ fn run_metal_check(
         }
     }
 
+    // 3. Step 3 Batched/Chunked Prefill parity check (logits + 1st decode step against CPU f32)
+    let mut chunk_state = gpu_model.new_state().expect("MetalState alloc failed");
+    let (chunk_logits, chunk_st) = gpu_model.prefill(&prompt_ids, &mut chunk_state);
+    let chunk_logits_cos = cosine_sim(&last_cpu_logits, &chunk_logits);
+    let chunk_next = argmax_id(&chunk_logits);
+    let mut chunk_dec_ok = chunk_next == cpu_tokens[0];
+    if cli.max_tokens > 1 {
+        let (chunk_l1, _) = gpu_model.forward_token(chunk_next, &mut chunk_state, true);
+        let c1_next = argmax_id(&chunk_l1);
+        chunk_dec_ok = chunk_dec_ok && (c1_next == cpu_tokens[1]);
+    }
+    let chunk_ok = chunk_logits_cos > 0.999 && chunk_dec_ok;
+
     let node_ok = min_node_cos > 0.999;
     let tok_ok = matched == cli.max_tokens;
     eprintln!(
         "\n=== M6 Metal Check Exit Gate ===\n\
          \x20 every node cos > 0.999 : {} ({:.6})\n\
          \x20 decode logits min_cos  : {:.6}\n\
-         \x20 greedy token parity    : {} ({}/{})",
+         \x20 greedy token parity    : {} ({}/{})\n\
+         \x20 chunked prefill parity : {} (logits_cos={:.6}, gpu={:.1} ms, {:.1} tok/s)",
         if node_ok { "PASS" } else { "FAIL" },
         min_node_cos,
         min_logit_cos,
         if tok_ok { "PASS" } else { "FAIL" },
         matched,
         cli.max_tokens,
+        if chunk_ok { "PASS" } else { "FAIL" },
+        chunk_logits_cos,
+        chunk_st.gpu_ms,
+        if chunk_st.wall_ms > 0.0 { prompt_ids.len() as f64 / (chunk_st.wall_ms / 1000.0) } else { 0.0 },
     );
     eprintln!("  Metal text: {}{}", cli.prompt, tok.decode(&gpu_tokens));
 
-    if !node_ok || !tok_ok {
+    if !node_ok || !tok_ok || !chunk_ok {
         process::exit(1);
     }
 }
@@ -476,16 +494,9 @@ fn run_metal(
         let _ = io::stdout().flush();
     }
 
-    // Prefill token-by-token (M6 decode kernels; batched/chunked prefill is Step 3)
+    // Batched / chunked Metal prefill (up to MAX_PREFILL_CHUNK = 32 tokens per chunk)
     let tp0 = Instant::now();
-    let mut last_logits = Vec::new();
-    for (idx, &tid) in prompt_ids.iter().enumerate() {
-        let is_last = idx + 1 == prompt_ids.len();
-        let (logits, _) = model.forward_token(tid, &mut state, is_last);
-        if is_last {
-            last_logits = logits;
-        }
-    }
+    let (mut last_logits, prefill_stats) = model.prefill(&prompt_ids, &mut state);
     let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
     // Decode loop
@@ -562,12 +573,19 @@ fn run_metal(
     } else {
         0.0
     };
+    let prefill_gpu_tok_s = if prefill_stats.gpu_ms > 0.0 {
+        prompt_ids.len() as f64 / (prefill_stats.gpu_ms / 1000.0)
+    } else {
+        0.0
+    };
 
     eprintln!(
-        "\n[timings] prefill: {} tok in {:.1} ms ({:.2} tok/s) | decode: {} tok ({} fwd) in {:.1} ms ({:.1} ms/tok, {:.2} tok/s)",
+        "\n[timings] prefill: {} tok in {:.1} ms wall ({:.2} tok/s), {:.1} ms gpu ({:.2} tok/s) | decode: {} tok ({} fwd) in {:.1} ms ({:.1} ms/tok, {:.2} tok/s)",
         prompt_ids.len(),
         prefill_ms,
         prefill_tok_s,
+        prefill_stats.gpu_ms,
+        prefill_gpu_tok_s,
         generated_tokens,
         decode_fwds,
         decode_ms,

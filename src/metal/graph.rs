@@ -18,8 +18,8 @@ use objc2_metal::{
 use crate::config::Inkling2Config;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::metal::buffers::{
-    F16ArenaBuilder, F16Slice, F32ArenaBuilder, F32Slice, IqGrids, MetalScratch, MetalState,
-    MtlBuf, WeightRef, ZeroCopyWeights,
+    F16ArenaBuilder, F16Slice, F32ArenaBuilder, F32Slice, IqGrids, MetalPrefillScratch,
+    MetalScratch, MetalState, MtlBuf, WeightRef, ZeroCopyWeights, MAX_PREFILL_CHUNK,
 };
 use crate::metal::device::MetalDevice;
 use crate::metal::MetalTokenStats;
@@ -122,12 +122,16 @@ struct PrepAttnParams {
     d_rel: u32,
     is_local: u32,
     sliding_window: u32,
+    kv_cap: u32,
     pos: u32,
     log_scale_floor: u32,
     qk_clip: f32,
     rel_clip: f32,
     rms_norm_eps: f32,
     log_scale_alpha: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -144,6 +148,116 @@ struct DecodeAttnParams {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+}
+
+// --- Step 3: Batched / Chunked Prefill parameter structs (kernels/prefill.metal) ---
+
+#[repr(C)]
+struct BatchEmbedParams {
+    t_len: u32,
+    d_model: u32,
+    row_bytes: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct BatchRmsNormParams {
+    n: u32,
+    t_len: u32,
+    eps: f32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct BatchSconvParams {
+    channels: u32,
+    kernel_size: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    t_len: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+struct BatchAttnResParams {
+    d_model: u32,
+    count: u32,
+    t_len: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+struct BatchLoopCtrlParams {
+    d_model: u32,
+    rank: u32,
+    t_len: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+struct GemmParams {
+    n_in: u32,
+    n_out: u32,
+    row_bytes: u32,
+    t_len: u32,
+}
+
+#[repr(C)]
+struct BatchMoeRouterParams {
+    d_model: u32,
+    n_experts: u32,
+    top_k: u32,
+    t_len: u32,
+    route_scale: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+struct BatchMoeReduceParams {
+    d_model: u32,
+    top_k: u32,
+    t_len: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct BatchPrepAttnParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    d_rel: u32,
+    is_local: u32,
+    sliding_window: u32,
+    kv_cap: u32,
+    pos_start: u32,
+    t_len: u32,
+    log_scale_floor: u32,
+    qk_clip: f32,
+    rel_clip: f32,
+    rms_norm_eps: f32,
+    log_scale_alpha: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+struct PrefillAttnParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    d_rel: u32,
+    rel_extent: u32,
+    is_local: u32,
+    sliding_window: u32,
+    pos_start: u32,
+    t_len: u32,
+    n_entries: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 // ============================================================================
@@ -216,6 +330,7 @@ pub struct MetalModel<'a> {
     f16_arena: MtlBuf,
     grids_buf: MtlBuf,
     scratch: MetalScratch,
+    prefill_scratch: MetalPrefillScratch,
 
     token_embd: WeightRef,
     token_embd_norm: F32Slice,
@@ -232,6 +347,7 @@ impl<'a> MetalModel<'a> {
         let mut weights = ZeroCopyWeights::new(&dev.device, mmap)?;
         let grids_buf = IqGrids::to_metal_buffer(&dev.device)?;
         let scratch = MetalScratch::new(&dev.device, &cfg)?;
+        let prefill_scratch = MetalPrefillScratch::new(&dev.device, &cfg)?;
         let mut arena = F32ArenaBuilder::new();
         let mut f16_builder = F16ArenaBuilder::new();
 
@@ -362,6 +478,7 @@ impl<'a> MetalModel<'a> {
             f16_arena,
             grids_buf,
             scratch,
+            prefill_scratch,
             token_embd,
             token_embd_norm,
             layers,
@@ -790,7 +907,7 @@ impl<'a> MetalModel<'a> {
 
             // E. Attention core (sconv + prep + decode_attn)
             let n_entries = if layer.is_local {
-                (state.pos + 1).min(self.cfg.sliding_window)
+                (state.pos + 1).min(vstate.cap)
             } else {
                 state.pos + 1
             };
@@ -801,12 +918,16 @@ impl<'a> MetalModel<'a> {
                 d_rel: self.cfg.relative_length as u32,
                 is_local: u32::from(layer.is_local),
                 sliding_window: self.cfg.sliding_window as u32,
+                kv_cap: vstate.cap as u32,
                 pos: state.pos as u32,
                 log_scale_floor: self.cfg.log_scale_floor as u32,
                 qk_clip: self.cfg.qk_clip,
                 rel_clip: self.cfg.relative_clip,
                 rms_norm_eps: self.cfg.rms_norm_eps,
                 log_scale_alpha: self.cfg.log_scale_alpha,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             let dec_p = DecodeAttnParams {
                 n_heads: n_heads as u32,
@@ -1135,17 +1256,21 @@ impl<'a> MetalModel<'a> {
             d_rel: self.cfg.relative_length as u32,
             is_local: u32::from(layer.is_local),
             sliding_window: self.cfg.sliding_window as u32,
+            kv_cap: vstate.cap as u32,
             pos: state.pos as u32,
             log_scale_floor: self.cfg.log_scale_floor as u32,
             qk_clip: self.cfg.qk_clip,
             rel_clip: self.cfg.relative_clip,
             rms_norm_eps: self.cfg.rms_norm_eps,
             log_scale_alpha: self.cfg.log_scale_alpha,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         self.encode_prepare_qkvr(enc, layer, vstate, &prep_p);
 
         let n_entries = if layer.is_local {
-            (state.pos + 1).min(self.cfg.sliding_window)
+            (state.pos + 1).min(vstate.cap)
         } else {
             state.pos + 1
         };
@@ -1683,6 +1808,870 @@ impl<'a> MetalModel<'a> {
             set_bytes(enc, &red_p, 2);
         }
         enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(d.div_ceil(256)), size1d(256));
+    }
+
+    // ========================================================================
+    // Step 3: Batched / Chunked Metal Prefill (up to MAX_PREFILL_CHUNK tokens)
+    // ========================================================================
+
+    /// Prefills an arbitrary prompt by splitting into chunks of up to `MAX_PREFILL_CHUNK` (32)
+    /// tokens. Single-token tail chunks delegate directly to `forward_token`; multi-token chunks
+    /// run `forward_chunk` with 4-token-tiled quantized GEMMs and GPU expert-grouped MoE.
+    pub fn prefill(
+        &self,
+        prompt_ids: &[u32],
+        state: &mut MetalState,
+    ) -> (Vec<f32>, MetalTokenStats) {
+        assert!(!prompt_ids.is_empty(), "prefill requires at least 1 token");
+        let mut total = MetalTokenStats {
+            wall_ms: 0.0,
+            gpu_ms: 0.0,
+            bytes_read: 0,
+        };
+        let mut last_logits = Vec::new();
+
+        let mut offset = 0usize;
+        while offset < prompt_ids.len() {
+            let end = (offset + MAX_PREFILL_CHUNK).min(prompt_ids.len());
+            let chunk = &prompt_ids[offset..end];
+            let is_last = end == prompt_ids.len();
+            let (logits, st) = if chunk.len() == 1 {
+                self.forward_token(chunk[0], state, is_last)
+            } else {
+                self.forward_chunk(chunk, state, is_last)
+            };
+            total.wall_ms += st.wall_ms;
+            total.gpu_ms += st.gpu_ms;
+            total.bytes_read += st.bytes_read;
+            if is_last {
+                last_logits = logits;
+            }
+            offset = end;
+        }
+        (last_logits, total)
+    }
+
+    /// Processes a chunk of `1..=MAX_PREFILL_CHUNK` tokens through all 48 visits in a single
+    /// Metal command buffer, appending all `T` tokens to the KV caches and conv histories.
+    /// If `compute_logits` is true, computes and returns the logits for the LAST token in the chunk.
+    pub fn forward_chunk(
+        &self,
+        token_ids: &[u32],
+        state: &mut MetalState,
+        compute_logits: bool,
+    ) -> (Vec<f32>, MetalTokenStats) {
+        let t_len = token_ids.len();
+        assert!(
+            (1..=MAX_PREFILL_CHUNK).contains(&t_len),
+            "forward_chunk expects 1..={MAX_PREFILL_CHUNK} tokens, got {t_len}"
+        );
+        let t0 = Instant::now();
+        let d = self.cfg.embedding_length;
+        let schedule = self.cfg.execution_schedule();
+        let ps = &self.prefill_scratch;
+
+        let gpu_embed = self.token_embd.ty == GgmlType::IQ4XS;
+        if gpu_embed {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    token_ids.as_ptr(),
+                    ps.token_ids.contents().as_ptr() as *mut u32,
+                    t_len,
+                );
+            }
+        } else {
+            let mut row = vec![0.0f32; d];
+            let slice = &self.mmap.as_bytes()
+                [self.token_embd.offset..self.token_embd.offset + self.token_embd.byte_len];
+            let dst_base = ps.embd_raw.contents().as_ptr() as *mut f32;
+            for (t, &tid) in token_ids.iter().enumerate() {
+                quant::read_row_f32(self.token_embd.ty, slice, d, tid as usize, &mut row);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(row.as_ptr(), dst_base.add(t * d), d);
+                }
+            }
+        }
+
+        let cmd = self
+            .dev
+            .queue
+            .commandBuffer()
+            .expect("commandBuffer failed");
+        let enc = cmd
+            .computeCommandEncoder()
+            .expect("computeCommandEncoder failed");
+
+        // 1. Batched embedding lookup + token_embd_norm -> prefill_scratch.bank[0]
+        if gpu_embed {
+            self.encode_embed_batch_iq4_xs(&enc, t_len);
+        }
+        self.encode_rmsnorm_batch(&enc, &ps.embd_raw, self.token_embd_norm, &ps.bank, d, t_len);
+
+        let mut n_blocks: usize = 1;
+        let mut has_partial = false;
+        let mut bytes_read: u64 = (t_len * quant::row_byte_len(self.token_embd.ty, d)) as u64;
+
+        // 2. Walk all 48 logical visits in the SAME command encoder
+        for (visit_idx, &(phys_l, pass_idx)) in schedule.iter().enumerate() {
+            bytes_read += self.encode_visit_batch(
+                &enc,
+                visit_idx,
+                phys_l,
+                pass_idx,
+                state,
+                t_len,
+                &mut n_blocks,
+                &mut has_partial,
+            );
+        }
+
+        // 3. Final depth residual mix -> output_norm + unembed + softcap on the LAST token only
+        if compute_logits {
+            let count = n_blocks + usize::from(has_partial);
+            self.encode_attn_res_mix_batch(
+                &enc,
+                &ps.bank,
+                count,
+                self.output_res_query,
+                0,
+                &ps.h_final,
+                t_len,
+            );
+            let last_tok_byte_off = (t_len - 1) * d * 4;
+            self.encode_rmsnorm(
+                &enc,
+                &ps.h_final,
+                last_tok_byte_off,
+                self.output_norm,
+                &self.scratch.x_final,
+                0,
+                d,
+            );
+            self.encode_matvec(
+                &enc,
+                self.output_weight,
+                &self.scratch.x_final,
+                &self.scratch.logits,
+                d,
+                self.cfg.vocab_size_unpadded,
+            );
+            if self.cfg.final_logit_softcapping > 0.0 {
+                self.encode_softcap(
+                    &enc,
+                    &self.scratch.logits,
+                    self.cfg.vocab_size_unpadded,
+                    self.cfg.final_logit_softcapping,
+                );
+            }
+            bytes_read += self.output_weight.byte_len as u64;
+        }
+
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+
+        state.pos += t_len;
+
+        let gpu_start = cmd.GPUStartTime();
+        let gpu_end = cmd.GPUEndTime();
+        let gpu_ms = if gpu_end > gpu_start {
+            (gpu_end - gpu_start) * 1000.0
+        } else {
+            0.0
+        };
+
+        let logits = if compute_logits {
+            MetalScratch::read_f32(&self.scratch.logits, self.cfg.vocab_size_unpadded)
+        } else {
+            Vec::new()
+        };
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        (
+            logits,
+            MetalTokenStats {
+                wall_ms,
+                gpu_ms,
+                bytes_read,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_visit_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        visit_idx: usize,
+        phys_l: usize,
+        pass_idx: usize,
+        state: &MetalState,
+        t_len: usize,
+        n_blocks: &mut usize,
+        has_partial: &mut bool,
+    ) -> u64 {
+        let d = self.cfg.embedding_length;
+        let d_bytes = d * 4;
+        let block_elems = t_len * d;
+        let block_bytes = block_elems * 4;
+        let n_heads = self.cfg.head_count[0];
+        let n_kv = self.cfg.head_count_kv[0];
+        let head_dim = self.cfg.head_dim;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let rel_dim = n_heads * self.cfg.relative_length;
+        let dyn_len = n_kv * self.cfg.shortconv_l_cache;
+        let ps = &self.prefill_scratch;
+
+        if phys_l == self.cfg.loop_start && pass_idx > 0 {
+            self.encode_copy_vec(enc, &ps.cur_pass_block0, 0, &ps.prev_pass_blocks, 0, block_elems);
+            self.encode_copy_vec(
+                enc,
+                &ps.bank,
+                (*n_blocks) * block_bytes,
+                &ps.prev_pass_blocks,
+                block_bytes,
+                block_elems,
+            );
+            self.encode_copy_vec(enc, &ps.prelude_bank, 0, &ps.bank, 0, 2 * block_elems);
+            *n_blocks = 1;
+            *has_partial = true;
+        }
+
+        let layer = &self.layers[phys_l];
+        let vstate = &state.visits[visit_idx];
+        let bank_count = *n_blocks + usize::from(*has_partial);
+
+        // --- A. Depth residual mix for Attention ---
+        if phys_l == 0 {
+            self.encode_copy_vec(enc, &ps.bank, 0, &ps.h_q, 0, block_elems);
+            self.encode_copy_vec(enc, &ps.bank, 0, &ps.h_k, 0, block_elems);
+            self.encode_copy_vec(enc, &ps.bank, 0, &ps.h_v, 0, block_elems);
+        } else if layer.is_local {
+            let rq = layer.attn_res_query.unwrap();
+            self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count, rq, 0, &ps.h_q, t_len);
+            self.encode_copy_vec(enc, &ps.h_q, 0, &ps.h_k, 0, block_elems);
+            self.encode_copy_vec(enc, &ps.h_q, 0, &ps.h_v, 0, block_elems);
+        } else {
+            let rq = layer.attn_res_query.unwrap();
+            self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count, rq, 0, &ps.h_q, t_len);
+            self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count, rq, d_bytes, &ps.h_k, t_len);
+            self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count, rq, 2 * d_bytes, &ps.h_v, t_len);
+        }
+
+        // --- B. Loop message controllers on core passes 1 & 2 ---
+        if pass_idx > 0 {
+            if let Some(lc) = &layer.loop_ctrl {
+                self.encode_attn_res_mix_batch(enc, &ps.prev_pass_blocks, 2, lc.msg_query, d_bytes, &ps.msg_buf, t_len);
+                self.encode_loop_ctrl_batch(enc, &ps.h_k, &ps.msg_buf, lc.k_down, lc.k_forget, lc.k_gain, t_len);
+
+                self.encode_attn_res_mix_batch(enc, &ps.prev_pass_blocks, 2, lc.msg_query, 2 * d_bytes, &ps.msg_buf, t_len);
+                self.encode_loop_ctrl_batch(enc, &ps.h_v, &ps.msg_buf, lc.v_down, lc.v_forget, lc.v_gain, t_len);
+
+                self.encode_attn_res_mix_batch(enc, &ps.prev_pass_blocks, 2, lc.msg_query, 0, &ps.msg_buf, t_len);
+                self.encode_loop_ctrl_batch(enc, &ps.h_q, &ps.msg_buf, lc.q_down, lc.q_forget, lc.q_gain, t_len);
+            }
+        }
+
+        // --- C. Pre-attention RMSNorm ---
+        if layer.is_local {
+            let wn = layer.attn_norm.unwrap();
+            self.encode_rmsnorm_batch(enc, &ps.h_q, wn, &ps.x_q, d, t_len);
+            if pass_idx == 0 {
+                self.encode_copy_vec(enc, &ps.x_q, 0, &ps.x_k, 0, block_elems);
+                self.encode_copy_vec(enc, &ps.x_q, 0, &ps.x_v, 0, block_elems);
+            } else {
+                self.encode_rmsnorm_batch(enc, &ps.h_k, wn, &ps.x_k, d, t_len);
+                self.encode_rmsnorm_batch(enc, &ps.h_v, wn, &ps.x_v, d, t_len);
+            }
+        } else {
+            self.encode_rmsnorm_batch(enc, &ps.h_q, layer.attn_q_inp_norm.unwrap(), &ps.x_q, d, t_len);
+            self.encode_rmsnorm_batch(enc, &ps.h_k, layer.attn_k_inp_norm.unwrap(), &ps.x_k, d, t_len);
+            self.encode_rmsnorm_batch(enc, &ps.h_v, layer.attn_v_inp_norm.unwrap(), &ps.x_v, d, t_len);
+        }
+
+        // --- D. Batched Q, K, V, Rel, Gate, Sink projections (4-token-tiled GEMM) ---
+        self.encode_gemm(enc, layer.attn_q, &ps.x_q, &ps.q, d, q_dim, t_len);
+        self.encode_gemm(enc, layer.attn_k, &ps.x_k, &ps.k_raw, d, kv_dim, t_len);
+        self.encode_gemm(enc, layer.attn_v, &ps.x_v, &ps.v_raw, d, kv_dim, t_len);
+        self.encode_gemm(enc, layer.attn_rel, &ps.x_q, &ps.r, d, rel_dim, t_len);
+        self.encode_gemm(enc, layer.attn_gate, &ps.x_q, &ps.gate, d, q_dim, t_len);
+        self.encode_gemm(enc, layer.attn_sink, &ps.x_q, &ps.sink, d, n_heads, t_len);
+
+        if layer.is_local {
+            self.encode_static_sconv_batch(enc, &ps.k_raw, layer.attn_k_conv, &vstate.k_sconv_hist, &ps.k, kv_dim, t_len);
+            self.encode_static_sconv_batch(enc, &ps.v_raw, layer.attn_v_conv, &vstate.v_sconv_hist, &ps.v, kv_dim, t_len);
+        } else {
+            self.encode_gemm(enc, layer.attn_k_conv_proj.unwrap(), &ps.x_k, &ps.dyn_k, d, dyn_len, t_len);
+            self.encode_gemm(enc, layer.attn_v_conv_proj.unwrap(), &ps.x_v, &ps.dyn_v, d, dyn_len, t_len);
+            self.encode_dynamic_sconv_batch(enc, &ps.k_raw, layer.attn_k_conv, &ps.dyn_k, &vstate.k_sconv_hist, &ps.k, kv_dim, t_len);
+            self.encode_dynamic_sconv_batch(enc, &ps.v_raw, layer.attn_v_conv, &ps.dyn_v, &vstate.v_sconv_hist, &ps.v, kv_dim, t_len);
+        }
+
+        // --- E. Batched L2 clip Q/K/R, unit-norm V, append KV cache, and causal attention ---
+        let prep_p = BatchPrepAttnParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv as u32,
+            head_dim: head_dim as u32,
+            d_rel: self.cfg.relative_length as u32,
+            is_local: u32::from(layer.is_local),
+            sliding_window: self.cfg.sliding_window as u32,
+            kv_cap: vstate.cap as u32,
+            pos_start: state.pos as u32,
+            t_len: t_len as u32,
+            log_scale_floor: self.cfg.log_scale_floor as u32,
+            qk_clip: self.cfg.qk_clip,
+            rel_clip: self.cfg.relative_clip,
+            rms_norm_eps: self.cfg.rms_norm_eps,
+            log_scale_alpha: self.cfg.log_scale_alpha,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        self.encode_prepare_qkvr_batch(enc, layer, vstate, &prep_p);
+
+        let n_entries = if layer.is_local {
+            (state.pos + t_len).min(vstate.cap)
+        } else {
+            state.pos + t_len
+        };
+        let attn_p = PrefillAttnParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv as u32,
+            head_dim: head_dim as u32,
+            d_rel: self.cfg.relative_length as u32,
+            rel_extent: self.cfg.relative_extent as u32,
+            is_local: u32::from(layer.is_local),
+            sliding_window: self.cfg.sliding_window as u32,
+            pos_start: state.pos as u32,
+            t_len: t_len as u32,
+            n_entries: n_entries as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        self.encode_prefill_attention(enc, layer, vstate, &attn_p);
+
+        self.encode_gemm(enc, layer.attn_output, &ps.attn_out_heads, &ps.attn_proj, q_dim, d, t_len);
+
+        // --- F. Post-attention short conv -> block boundary check -> update depth residual bank ---
+        if phys_l > 0 && phys_l % self.cfg.attn_res_block_size == 0 {
+            if phys_l == self.cfg.loop_start + self.cfg.attn_res_block_size {
+                self.encode_copy_vec(
+                    enc,
+                    &ps.bank,
+                    (*n_blocks) * block_bytes,
+                    &ps.cur_pass_block0,
+                    0,
+                    block_elems,
+                );
+            }
+            if *has_partial {
+                *n_blocks += 1;
+                *has_partial = false;
+            }
+        }
+        self.encode_static_sconv_batch(
+            enc,
+            &ps.attn_proj,
+            layer.attn_post_conv,
+            &vstate.attn_post_hist,
+            &ps.attn_conv_out,
+            d,
+            t_len,
+        );
+        let partial_off = (*n_blocks) * block_bytes;
+        if *has_partial {
+            self.encode_add_inplace(enc, &ps.bank, partial_off, &ps.attn_conv_out, block_elems);
+        } else {
+            self.encode_copy_vec(enc, &ps.attn_conv_out, 0, &ps.bank, partial_off, block_elems);
+            *has_partial = true;
+        }
+
+        // --- G. Depth residual mix + loop controller + GPU expert-grouped sparse MoE ---
+        let bank_count_ffn = *n_blocks + usize::from(*has_partial);
+        self.encode_attn_res_mix_batch(enc, &ps.bank, bank_count_ffn, layer.ffn_res_query, 0, &ps.h_ffn, t_len);
+        if pass_idx > 0 {
+            if let Some(lc) = &layer.loop_ctrl {
+                self.encode_attn_res_mix_batch(enc, &ps.prev_pass_blocks, 2, lc.msg_query, 3 * d_bytes, &ps.msg_buf, t_len);
+                self.encode_loop_ctrl_batch(enc, &ps.h_ffn, &ps.msg_buf, lc.ffn_down, lc.ffn_forget, lc.ffn_gain, t_len);
+            }
+        }
+
+        self.encode_rmsnorm_batch(enc, &ps.h_ffn, layer.ffn_norm, &ps.x_ffn, d, t_len);
+        self.encode_moe_batch(enc, layer, t_len);
+
+        self.encode_static_sconv_batch(
+            enc,
+            &ps.moe_out,
+            layer.ffn_post_conv,
+            &vstate.ffn_post_hist,
+            &ps.ffn_conv_out,
+            d,
+            t_len,
+        );
+        self.encode_add_inplace(enc, &ps.bank, partial_off, &ps.ffn_conv_out, block_elems);
+
+        if phys_l == self.cfg.loop_start - 1 {
+            self.encode_copy_vec(enc, &ps.bank, 0, &ps.prelude_bank, 0, 2 * block_elems);
+        }
+
+        let kv_read_bytes = (t_len * n_entries * kv_dim * 2 * 4) as u64;
+        layer.active_weight_bytes * t_len.div_ceil(4) as u64 + kv_read_bytes
+    }
+
+    fn encode_embed_batch_iq4_xs(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        t_len: usize,
+    ) {
+        let d = self.cfg.embedding_length;
+        let row_bytes = quant::row_byte_len(self.token_embd.ty, d);
+        let p = BatchEmbedParams {
+            t_len: t_len as u32,
+            d_model: d as u32,
+            row_bytes: row_bytes as u32,
+            _pad: 0,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("embed_lookup_batch_iq4_xs"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(
+                Some(&*self.weights.buffers[self.token_embd.buf_idx]),
+                self.token_embd.offset,
+                0,
+            );
+            enc.setBuffer_offset_atIndex(Some(&*self.prefill_scratch.token_ids), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*self.prefill_scratch.embd_raw), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 3);
+            set_bytes(enc, &p, 4);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: d / 256,
+                height: t_len,
+                depth: 1,
+            },
+            size1d(128),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gemm(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        w: WeightRef,
+        x: &MtlBuf,
+        y: &MtlBuf,
+        n_in: usize,
+        n_out: usize,
+        t_len: usize,
+    ) {
+        let row_bytes = quant::row_byte_len(w.ty, n_in);
+        let p = GemmParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            row_bytes: row_bytes as u32,
+            t_len: t_len as u32,
+        };
+        enc.setComputePipelineState(self.dev.gemm_pipeline(w.ty));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*self.weights.buffers[w.buf_idx]), w.offset, 0);
+            enc.setBuffer_offset_atIndex(Some(&**x), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&**y), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 3);
+            set_bytes(enc, &p, 4);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: n_out.div_ceil(4),
+                height: t_len.div_ceil(4),
+                depth: 1,
+            },
+            size1d(128),
+        );
+    }
+
+    fn encode_rmsnorm_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x: &MtlBuf,
+        weight: F32Slice,
+        out: &MtlBuf,
+        n: usize,
+        t_len: usize,
+    ) {
+        let p = BatchRmsNormParams {
+            n: n as u32,
+            t_len: t_len as u32,
+            eps: self.cfg.rms_norm_eps,
+            _pad: 0,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("rmsnorm_batch_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&**x), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), weight.offset, 1);
+            enc.setBuffer_offset_atIndex(Some(&**out), 0, 2);
+            set_bytes(enc, &p, 3);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(t_len), size1d(256));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_static_sconv_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x: &MtlBuf,
+        weight: F32Slice,
+        hist: &MtlBuf,
+        out: &MtlBuf,
+        channels: usize,
+        t_len: usize,
+    ) {
+        let p = BatchSconvParams {
+            channels: channels as u32,
+            kernel_size: self.cfg.shortconv_l_cache as u32,
+            n_kv_heads: 0,
+            head_dim: 0,
+            t_len: t_len as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("static_sconv_batch_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&**x), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), weight.offset, 1);
+            enc.setBuffer_offset_atIndex(Some(&**hist), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&**out), 0, 3);
+            set_bytes(enc, &p, 4);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(channels.div_ceil(256)), size1d(256));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dynamic_sconv_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x: &MtlBuf,
+        static_w: F32Slice,
+        dyn_w: &MtlBuf,
+        hist: &MtlBuf,
+        out: &MtlBuf,
+        channels: usize,
+        t_len: usize,
+    ) {
+        let p = BatchSconvParams {
+            channels: channels as u32,
+            kernel_size: self.cfg.shortconv_l_cache as u32,
+            n_kv_heads: self.cfg.head_count_kv[0] as u32,
+            head_dim: self.cfg.head_dim as u32,
+            t_len: t_len as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("dynamic_sconv_batch_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&**x), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), static_w.offset, 1);
+            enc.setBuffer_offset_atIndex(Some(&**dyn_w), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&**hist), 0, 3);
+            enc.setBuffer_offset_atIndex(Some(&**out), 0, 4);
+            set_bytes(enc, &p, 5);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(channels.div_ceil(256)), size1d(256));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_attn_res_mix_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        bank: &MtlBuf,
+        count: usize,
+        query: F32Slice,
+        query_extra_off: usize,
+        out: &MtlBuf,
+        t_len: usize,
+    ) {
+        let p = BatchAttnResParams {
+            d_model: self.cfg.embedding_length as u32,
+            count: count as u32,
+            t_len: t_len as u32,
+            eps: self.cfg.rms_norm_eps,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("attn_res_mix_batch_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&**bank), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), query.offset + query_extra_off, 1);
+            enc.setBuffer_offset_atIndex(Some(&**out), 0, 2);
+            set_bytes(enc, &p, 3);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(t_len), size1d(256));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_loop_ctrl_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        h: &MtlBuf,
+        m: &MtlBuf,
+        w_down: F16Slice,
+        w_forget: F16Slice,
+        w_gain: F16Slice,
+        t_len: usize,
+    ) {
+        let d = self.cfg.embedding_length;
+        let rank = self.cfg.loop_gate_rank;
+        let p = BatchLoopCtrlParams {
+            d_model: d as u32,
+            rank: rank as u32,
+            t_len: t_len as u32,
+            eps: self.cfg.rms_norm_eps,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("loop_ctrl_down_batch_f16"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&**h), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&**m), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*self.f16_arena), w_down.offset, 2);
+            enc.setBuffer_offset_atIndex(Some(&*self.prefill_scratch.loop_z), 0, 3);
+            set_bytes(enc, &p, 4);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: rank.div_ceil(4),
+                height: t_len,
+                depth: 1,
+            },
+            size1d(128),
+        );
+
+        enc.setComputePipelineState(self.dev.pipeline("loop_ctrl_apply_batch_f16"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&**h), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&**m), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*self.prefill_scratch.loop_z), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*self.f16_arena), w_forget.offset, 3);
+            enc.setBuffer_offset_atIndex(Some(&*self.f16_arena), w_gain.offset, 4);
+            set_bytes(enc, &p, 5);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: d.div_ceil(32),
+                height: t_len,
+                depth: 1,
+            },
+            size1d(128),
+        );
+    }
+
+    fn encode_prepare_qkvr_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        layer: &MetalLayer,
+        vstate: &crate::metal::buffers::MetalVisitState,
+        p: &BatchPrepAttnParams,
+    ) {
+        let ps = &self.prefill_scratch;
+        enc.setComputePipelineState(self.dev.pipeline("prepare_qkvr_and_append_kv_batch_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*ps.q), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*ps.k), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*ps.v), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*ps.r), 0, 3);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), layer.attn_q_clip.offset, 4);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), layer.attn_rel_clip.offset, 5);
+            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_k), 0, 6);
+            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_v), 0, 7);
+            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_abs_pos), 0, 8);
+            set_bytes(enc, p, 9);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: (p.n_heads + p.n_kv_heads) as usize,
+                height: p.t_len as usize,
+                depth: 1,
+            },
+            size1d(128),
+        );
+    }
+
+    fn encode_prefill_attention(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        layer: &MetalLayer,
+        vstate: &crate::metal::buffers::MetalVisitState,
+        p: &PrefillAttnParams,
+    ) {
+        let ps = &self.prefill_scratch;
+        enc.setComputePipelineState(self.dev.pipeline("prefill_attention_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*ps.q), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*ps.r), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_k), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_v), 0, 3);
+            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_abs_pos), 0, 4);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), layer.attn_rel_bias.offset, 5);
+            enc.setBuffer_offset_atIndex(Some(&*ps.sink), 0, 6);
+            enc.setBuffer_offset_atIndex(Some(&*ps.gate), 0, 7);
+            enc.setBuffer_offset_atIndex(Some(&*ps.attn_out_heads), 0, 8);
+            set_bytes(enc, p, 9);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: p.n_heads as usize,
+                height: p.t_len as usize,
+                depth: 1,
+            },
+            size1d(128),
+        );
+    }
+
+    fn encode_moe_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        layer: &MetalLayer,
+        t_len: usize,
+    ) {
+        let d = self.cfg.embedding_length;
+        let n_experts = self.cfg.expert_count;
+        let top_k = self.cfg.expert_used_count;
+        let ffn_dim = self.cfg.expert_ffn_length;
+        let ps = &self.prefill_scratch;
+
+        // 1. Batched F16 router scores -> top-8 selection -> zero-atomic expert bucketing
+        let rp = BatchMoeRouterParams {
+            d_model: d as u32,
+            n_experts: n_experts as u32,
+            top_k: top_k as u32,
+            t_len: t_len as u32,
+            route_scale: self.cfg.expert_weights_scale,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("moe_router_scores_batch_f16"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*ps.x_ffn), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*self.f16_arena), layer.ffn_gate_inp.offset, 1);
+            enc.setBuffer_offset_atIndex(Some(&*ps.router_logits), 0, 2);
+            set_bytes(enc, &rp, 3);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: n_experts.div_ceil(8),
+                height: t_len,
+                depth: 1,
+            },
+            size1d(128),
+        );
+
+        enc.setComputePipelineState(self.dev.pipeline("moe_router_top8_batch_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*ps.router_logits), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), layer.exp_probs_b.offset, 1);
+            enc.setBuffer_offset_atIndex(Some(&*ps.expert_ids), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*ps.expert_weights), 0, 3);
+            set_bytes(enc, &rp, 4);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(t_len), size1d(32));
+
+        enc.setComputePipelineState(self.dev.pipeline("moe_build_buckets_u32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*ps.expert_ids), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_counts), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_offsets), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_assignments), 0, 3);
+            set_bytes(enc, &rp, 4);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(1), size1d(128));
+
+        // 2. Expert-grouped Gate+Up + SiTU (reads each active expert's weights ONCE per 4 tokens)
+        let gu_w = layer.ffn_gate_up_exps;
+        let gup = MoeGateUpParams {
+            d_model: d as u32,
+            ffn_dim: ffn_dim as u32,
+            row_bytes: quant::row_byte_len(gu_w.ty, d) as u32,
+            has_scale: u32::from(layer.ffn_gate_up_scale.is_some()),
+            situ_beta: self.cfg.situ_beta,
+            situ_linear_beta: self.cfg.situ_linear_beta,
+        };
+        enc.setComputePipelineState(self.dev.moe_gate_up_grp_pipeline(gu_w.ty));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*self.weights.buffers[gu_w.buf_idx]), gu_w.offset, 0);
+            enc.setBuffer_offset_atIndex(Some(&*ps.x_ffn), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_counts), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_offsets), 0, 3);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_assignments), 0, 4);
+            if let Some(sc) = layer.ffn_gate_up_scale {
+                enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), sc.offset, 5);
+            } else {
+                enc.setBuffer_offset_atIndex(Some(&*self.scratch.dummy_f32), 0, 5);
+            }
+            enc.setBuffer_offset_atIndex(Some(&*ps.moe_hidden), 0, 6);
+            enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 7);
+            set_bytes(enc, &gup, 8);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: ffn_dim.div_ceil(4),
+                height: n_experts,
+                depth: 1,
+            },
+            size1d(128),
+        );
+
+        // 3. Expert-grouped Down projection * (routing_weight * down_scale)
+        let dn_w = layer.ffn_down_exps;
+        let dnp = MoeDownParams {
+            d_model: d as u32,
+            ffn_dim: ffn_dim as u32,
+            row_bytes: quant::row_byte_len(dn_w.ty, ffn_dim) as u32,
+            has_scale: u32::from(layer.ffn_down_scale.is_some()),
+        };
+        enc.setComputePipelineState(self.dev.moe_down_grp_pipeline(dn_w.ty));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*self.weights.buffers[dn_w.buf_idx]), dn_w.offset, 0);
+            enc.setBuffer_offset_atIndex(Some(&*ps.moe_hidden), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_counts), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_offsets), 0, 3);
+            enc.setBuffer_offset_atIndex(Some(&*ps.exp_assignments), 0, 4);
+            enc.setBuffer_offset_atIndex(Some(&*ps.expert_weights), 0, 5);
+            if let Some(sc) = layer.ffn_down_scale {
+                enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), sc.offset, 6);
+            } else {
+                enc.setBuffer_offset_atIndex(Some(&*self.scratch.dummy_f32), 0, 6);
+            }
+            enc.setBuffer_offset_atIndex(Some(&*ps.moe_partials), 0, 7);
+            enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 8);
+            set_bytes(enc, &dnp, 9);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: d.div_ceil(4),
+                height: n_experts,
+                depth: 1,
+            },
+            size1d(128),
+        );
+
+        // 4. Reduce top-8 expert outputs per token into `moe_out`
+        let red_p = BatchMoeReduceParams {
+            d_model: d as u32,
+            top_k: top_k as u32,
+            t_len: t_len as u32,
+            _pad: 0,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("moe_reduce_topk_batch_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*ps.moe_partials), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*ps.moe_out), 0, 1);
+            set_bytes(enc, &red_p, 2);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: d.div_ceil(256),
+                height: t_len,
+                depth: 1,
+            },
+            size1d(256),
+        );
     }
 }
 

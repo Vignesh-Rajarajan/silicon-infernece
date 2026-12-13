@@ -16,6 +16,7 @@ const DEQUANT_SRC: &str = include_str!("../../kernels/dequant.metal");
 const OPS_SRC: &str = include_str!("../../kernels/ops.metal");
 const MOE_SRC: &str = include_str!("../../kernels/moe.metal");
 const ATTN_SRC: &str = include_str!("../../kernels/attention.metal");
+const PREFILL_SRC: &str = include_str!("../../kernels/prefill.metal");
 
 pub type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
@@ -85,6 +86,27 @@ impl MetalDevice {
         self.pipeline(moe_down_kernel_name(ty))
     }
 
+    /// Returns the batched 4-token `gemm_*` pipeline for a given `GgmlType`.
+    pub fn gemm_pipeline(&self, ty: GgmlType) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        self.pipeline(gemm_kernel_name(ty))
+    }
+
+    /// Returns the expert-grouped `moe_gate_up_grp_*` pipeline for a given `GgmlType`.
+    pub fn moe_gate_up_grp_pipeline(
+        &self,
+        ty: GgmlType,
+    ) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        self.pipeline(moe_gate_up_grp_kernel_name(ty))
+    }
+
+    /// Returns the expert-grouped `moe_down_grp_*` pipeline for a given `GgmlType`.
+    pub fn moe_down_grp_pipeline(
+        &self,
+        ty: GgmlType,
+    ) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        self.pipeline(moe_down_grp_kernel_name(ty))
+    }
+
     fn precompile_all(&mut self) -> io::Result<()> {
         let fixed_names = [
             "embed_lookup_iq4_xs",
@@ -102,6 +124,20 @@ impl MetalDevice {
             "moe_reduce_topk_f32",
             "prepare_qkvr_and_append_kv_f32",
             "decode_attention_f32",
+            // Step 3: Batched prefill kernels
+            "embed_lookup_batch_iq4_xs",
+            "rmsnorm_batch_f32",
+            "static_sconv_batch_f32",
+            "dynamic_sconv_batch_f32",
+            "attn_res_mix_batch_f32",
+            "loop_ctrl_down_batch_f16",
+            "loop_ctrl_apply_batch_f16",
+            "moe_router_scores_batch_f16",
+            "moe_router_top8_batch_f32",
+            "moe_build_buckets_u32",
+            "moe_reduce_topk_batch_f32",
+            "prepare_qkvr_and_append_kv_batch_f32",
+            "prefill_attention_f32",
         ];
         for name in fixed_names {
             self.compile_one(name)?;
@@ -128,6 +164,9 @@ impl MetalDevice {
             self.compile_one(matvec_kernel_name(ty))?;
             self.compile_one(moe_gate_up_kernel_name(ty))?;
             self.compile_one(moe_down_kernel_name(ty))?;
+            self.compile_one(gemm_kernel_name(ty))?;
+            self.compile_one(moe_gate_up_grp_kernel_name(ty))?;
+            self.compile_one(moe_down_grp_kernel_name(ty))?;
         }
         Ok(())
     }
@@ -169,7 +208,7 @@ fn load_library(
 
     // Fallback: compile concatenated Metal source at runtime via Metal's JIT compiler.
     let mut full_src = String::with_capacity(
-        DEQUANT_SRC.len() + OPS_SRC.len() + MOE_SRC.len() + ATTN_SRC.len() + 64,
+        DEQUANT_SRC.len() + OPS_SRC.len() + MOE_SRC.len() + ATTN_SRC.len() + PREFILL_SRC.len() + 80,
     );
     full_src.push_str(DEQUANT_SRC);
     full_src.push('\n');
@@ -178,6 +217,8 @@ fn load_library(
     full_src.push_str(MOE_SRC);
     full_src.push('\n');
     full_src.push_str(ATTN_SRC);
+    full_src.push('\n');
+    full_src.push_str(PREFILL_SRC);
 
     let ns_src = NSString::from_str(&full_src);
     device
@@ -250,5 +291,68 @@ pub fn moe_down_kernel_name(ty: GgmlType) -> &'static str {
         GgmlType::IQ2S => "moe_down_iq2_s",
         GgmlType::IQ1S => "moe_down_iq1_s",
         other => panic!("Unsupported Metal MoE down GgmlType: {other:?}"),
+    }
+}
+
+pub fn gemm_kernel_name(ty: GgmlType) -> &'static str {
+    match ty {
+        GgmlType::F32 => "gemm_f32",
+        GgmlType::F16 => "gemm_f16",
+        GgmlType::BF16 => "gemm_bf16",
+        GgmlType::Q8_0 => "gemm_q8_0",
+        GgmlType::Q2_0 => "gemm_q2_0",
+        GgmlType::NVFP4 => "gemm_nvfp4",
+        GgmlType::Q4K => "gemm_q4_k",
+        GgmlType::Q5K => "gemm_q5_k",
+        GgmlType::Q6K => "gemm_q6_k",
+        GgmlType::IQ4XS => "gemm_iq4_xs",
+        GgmlType::IQ3XXS => "gemm_iq3_xxs",
+        GgmlType::IQ2XXS => "gemm_iq2_xxs",
+        GgmlType::IQ2XS => "gemm_iq2_xs",
+        GgmlType::IQ2S => "gemm_iq2_s",
+        GgmlType::IQ1S => "gemm_iq1_s",
+        other => panic!("Unsupported Metal gemm GgmlType: {other:?}"),
+    }
+}
+
+pub fn moe_gate_up_grp_kernel_name(ty: GgmlType) -> &'static str {
+    match ty {
+        GgmlType::F32 => "moe_gate_up_grp_f32",
+        GgmlType::F16 => "moe_gate_up_grp_f16",
+        GgmlType::BF16 => "moe_gate_up_grp_bf16",
+        GgmlType::Q8_0 => "moe_gate_up_grp_q8_0",
+        GgmlType::Q2_0 => "moe_gate_up_grp_q2_0",
+        GgmlType::NVFP4 => "moe_gate_up_grp_nvfp4",
+        GgmlType::Q4K => "moe_gate_up_grp_q4_k",
+        GgmlType::Q5K => "moe_gate_up_grp_q5_k",
+        GgmlType::Q6K => "moe_gate_up_grp_q6_k",
+        GgmlType::IQ4XS => "moe_gate_up_grp_iq4_xs",
+        GgmlType::IQ3XXS => "moe_gate_up_grp_iq3_xxs",
+        GgmlType::IQ2XXS => "moe_gate_up_grp_iq2_xxs",
+        GgmlType::IQ2XS => "moe_gate_up_grp_iq2_xs",
+        GgmlType::IQ2S => "moe_gate_up_grp_iq2_s",
+        GgmlType::IQ1S => "moe_gate_up_grp_iq1_s",
+        other => panic!("Unsupported Metal grouped MoE gate_up GgmlType: {other:?}"),
+    }
+}
+
+pub fn moe_down_grp_kernel_name(ty: GgmlType) -> &'static str {
+    match ty {
+        GgmlType::F32 => "moe_down_grp_f32",
+        GgmlType::F16 => "moe_down_grp_f16",
+        GgmlType::BF16 => "moe_down_grp_bf16",
+        GgmlType::Q8_0 => "moe_down_grp_q8_0",
+        GgmlType::Q2_0 => "moe_down_grp_q2_0",
+        GgmlType::NVFP4 => "moe_down_grp_nvfp4",
+        GgmlType::Q4K => "moe_down_grp_q4_k",
+        GgmlType::Q5K => "moe_down_grp_q5_k",
+        GgmlType::Q6K => "moe_down_grp_q6_k",
+        GgmlType::IQ4XS => "moe_down_grp_iq4_xs",
+        GgmlType::IQ3XXS => "moe_down_grp_iq3_xxs",
+        GgmlType::IQ2XXS => "moe_down_grp_iq2_xxs",
+        GgmlType::IQ2XS => "moe_down_grp_iq2_xs",
+        GgmlType::IQ2S => "moe_down_grp_iq2_s",
+        GgmlType::IQ1S => "moe_down_grp_iq1_s",
+        other => panic!("Unsupported Metal grouped MoE down GgmlType: {other:?}"),
     }
 }
