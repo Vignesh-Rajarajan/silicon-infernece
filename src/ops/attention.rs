@@ -80,41 +80,44 @@ pub fn prepare_qkvr(
     }
 }
 
-/// Computes single-token GQA attention over cached keys `k_cache` and values `v_cache`
-/// (each containing `seq_len` entries of width `n_kv_heads * head_dim`), applying the
-/// banded relative position bias and attention sink. The caller applies the
-/// sigmoid output gate (llama.cpp traces `kqv_out` before it).
-pub fn attend_single_token(
+/// Computes single-token GQA attention over an iterator of `(k, v, abs_pos)` entries,
+/// computing relative distance directly as `dist = p.pos - abs_pos` so ring-buffered local
+/// caches behave identically to unbounded caches past `sliding_window` (1,024 tokens).
+///
+/// The caller applies the sigmoid output gate after this call (matching `llama.cpp`'s
+/// `kqv_out-{il}` trace point).
+pub fn attend_single_token<'a, I>(
     q: &[f32],
     r: &[f32],
-    k_cache: &[f32],
-    v_cache: &[f32],
-    seq_len: usize,
+    entries: I,
     p: &AttentionParams<'_>,
     out: &mut [f32],
-) {
-    let kv_dim = p.n_kv_heads * p.head_dim;
+) where
+    I: Iterator<Item = (&'a [f32], &'a [f32], usize)> + Clone,
+{
     let group_size = p.n_heads / p.n_kv_heads;
     let scale = 1.0 / (p.head_dim as f32).sqrt();
 
-    // Sliding-window layers only attend to the most recent `sliding_window` tokens.
-    let start_pos = if p.is_local {
-        seq_len.saturating_sub(p.sliding_window)
-    } else {
-        0
-    };
-    let active_len = seq_len - start_pos;
-    let mut scores = vec![0.0f32; active_len + 1]; // +1 for the virtual sink token
+    let (cap_hint, _) = entries.size_hint();
+    let mut scores = Vec::with_capacity(cap_hint + 1);
 
     for h in 0..p.n_heads {
         let kh = h / group_size;
+        let kv_off = kh * p.head_dim;
         let qh = &q[h * p.head_dim..(h + 1) * p.head_dim];
         let rh = &r[h * p.d_rel..(h + 1) * p.d_rel];
 
-        // 1. Compute attention logits: Q·K / sqrt(d) + relative_bias(distance)
+        // 1. Compute attention logits: Q·K / sqrt(d) + relative_bias(pos - abs_pos)
+        scores.clear();
         let mut max_s = f32::NEG_INFINITY;
-        for (idx, t) in (start_pos..seq_len).enumerate() {
-            let kt = &k_cache[t * kv_dim + kh * p.head_dim..t * kv_dim + (kh + 1) * p.head_dim];
+        for (k_entry, _v_entry, abs_pos) in entries.clone() {
+            debug_assert!(p.pos >= abs_pos);
+            let dist = p.pos - abs_pos;
+            if p.is_local && dist >= p.sliding_window {
+                continue;
+            }
+
+            let kt = &k_entry[kv_off..kv_off + p.head_dim];
             let mut dot = 0.0f32;
             for d in 0..p.head_dim {
                 dot += qh[d] * kt[d];
@@ -122,7 +125,6 @@ pub fn attend_single_token(
             let mut logit = dot * scale;
 
             // Banded relative bias for distances 0 .. rel_extent-1 (distance 0 = current token)
-            let dist = (seq_len - 1) - t;
             if dist < p.rel_extent {
                 let rb = &p.rel_bias_table[dist * p.d_rel..(dist + 1) * p.d_rel];
                 let mut rel_dot = 0.0f32;
@@ -132,7 +134,7 @@ pub fn attend_single_token(
                 logit += rel_dot;
             }
 
-            scores[idx] = logit;
+            scores.push(logit);
             if logit > max_s {
                 max_s = logit;
             }
@@ -140,12 +142,12 @@ pub fn attend_single_token(
 
         // 2. Append the learned sink logit (contributes to softmax denominator with zero value).
         let sink = p.sink_logits[h];
-        scores[active_len] = sink;
+        scores.push(sink);
         if sink > max_s {
             max_s = sink;
         }
 
-        // 3. Softmax over [start_pos..seq_len] + sink
+        // 3. Softmax over active entries + sink
         let mut sum_exp = 0.0f32;
         for s in scores.iter_mut() {
             *s = (*s - max_s).exp();
@@ -153,16 +155,96 @@ pub fn attend_single_token(
         }
         let inv_sum = 1.0 / sum_exp;
 
-        // 4. Weighted sum of Values (sink has V = 0, so we only loop over `0..active_len`)
+        // 4. Weighted sum of Values (sink has V = 0, so we only loop over real KV entries)
         let out_h = &mut out[h * p.head_dim..(h + 1) * p.head_dim];
         out_h.fill(0.0);
-        for (idx, t) in (start_pos..seq_len).enumerate() {
+        let mut idx = 0usize;
+        for (_k_entry, v_entry, abs_pos) in entries.clone() {
+            let dist = p.pos - abs_pos;
+            if p.is_local && dist >= p.sliding_window {
+                continue;
+            }
             let w = scores[idx] * inv_sum;
-            let vt = &v_cache[t * kv_dim + kh * p.head_dim..t * kv_dim + (kh + 1) * p.head_dim];
+            idx += 1;
+            let vt = &v_entry[kv_off..kv_off + p.head_dim];
             for d in 0..p.head_dim {
                 out_h[d] += w * vt[d];
             }
         }
+    }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::kv_cache::KvStore;
+
+    /// Verifies that `KvStore::Ring(1024)` produces bit-identical attention output to an
+    /// unbounded `KvStore::Grow` across the `pos = 1023, 1024, 1025` sliding-window boundary.
+    #[test]
+    fn ring_matches_grow_across_1024_boundary() {
+        let n_heads = 2;
+        let n_kv = 1;
+        let head_dim = 4;
+        let d_rel = 2;
+        let rel_extent = 1024;
+        let sliding_window = 1024;
+
+        let mut ring = KvStore::new_ring(sliding_window, n_kv * head_dim);
+        let mut grow = KvStore::new_grow(1030, n_kv * head_dim);
+
+        let q_clip_scale = vec![1.0f32; n_heads * head_dim];
+        let rel_clip_scale = vec![1.0f32; n_heads * d_rel];
+        let rel_bias_table: Vec<f32> = (0..rel_extent * d_rel)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
+            .collect();
+        let sink_logits = vec![0.1f32, -0.2f32];
+        let q = vec![0.3f32; n_heads * head_dim];
+        let r = vec![0.2f32; n_heads * d_rel];
+
+        let mut out_ring = vec![0.0f32; n_heads * head_dim];
+        let mut out_grow = vec![0.0f32; n_heads * head_dim];
+
+        for pos in 0..=1025usize {
+            let k = [
+                (pos as f32 * 0.013).sin(),
+                (pos as f32 * 0.017).cos(),
+                (pos as f32 * 0.019).sin(),
+                (pos as f32 * 0.023).cos(),
+            ];
+            let v = [
+                (pos as f32 * 0.011).cos(),
+                (pos as f32 * 0.029).sin(),
+                (pos as f32 * 0.031).cos(),
+                (pos as f32 * 0.037).sin(),
+            ];
+            ring.append(&k, &v, pos);
+            grow.append(&k, &v, pos);
+
+            if matches!(pos, 0 | 1022 | 1023 | 1024 | 1025) {
+                let p = AttentionParams {
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    head_dim,
+                    d_rel,
+                    rel_extent,
+                    is_local: true,
+                    sliding_window,
+                    qk_clip: 1.0,
+                    rel_clip: 1.0,
+                    rms_norm_eps: 1e-6,
+                    log_scale_floor: 8192,
+                    log_scale_alpha: 0.1,
+                    pos,
+                    q_clip_scale: &q_clip_scale,
+                    rel_clip_scale: &rel_clip_scale,
+                    rel_bias_table: &rel_bias_table,
+                    sink_logits: &sink_logits,
+                };
+                attend_single_token(&q, &r, ring.iter(), &p, &mut out_ring);
+                attend_single_token(&q, &r, grow.iter(), &p, &mut out_grow);
+                assert_eq!(out_ring, out_grow, "mismatch at pos={pos}");
+            }
+        }
     }
 }

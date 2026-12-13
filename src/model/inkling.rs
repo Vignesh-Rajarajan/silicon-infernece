@@ -480,14 +480,12 @@ impl<'a> Inkling2Model<'a> {
                     *val = quant::fp4::f16_to_f32(quant::fp4::f32_to_f16(*val));
                 }
             }
-            vstate.append_kv(&k, &v);
+            vstate.append_kv(&k, &v, state.pos);
 
             attend_single_token(
                 &q,
                 &r,
-                &vstate.k_cache,
-                &vstate.v_cache,
-                vstate.seq_len,
+                vstate.kv.iter(),
                 &attn_params,
                 &mut attn_out_heads,
             );

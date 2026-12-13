@@ -1,0 +1,254 @@
+//! Metal device, command queue, shader library loading, and compute pipeline cache.
+
+use std::collections::HashMap;
+use std::io;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSString, NSURL};
+use objc2_metal::{
+    MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
+};
+
+use crate::gguf::GgmlType;
+
+const DEQUANT_SRC: &str = include_str!("../../kernels/dequant.metal");
+const OPS_SRC: &str = include_str!("../../kernels/ops.metal");
+const MOE_SRC: &str = include_str!("../../kernels/moe.metal");
+const ATTN_SRC: &str = include_str!("../../kernels/attention.metal");
+
+pub type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+pub struct MetalDevice {
+    pub device: Retained<ProtocolObject<dyn MTLDevice>>,
+    pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pub library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    pipelines: HashMap<String, Pipeline>,
+}
+
+impl MetalDevice {
+    /// Initializes the system default Apple Silicon GPU, loads the compiled `.metallib`
+    /// (falling back to runtime `newLibraryWithSource` if `xcrun metal` was unavailable at
+    /// build time), and pre-compiles all compute pipelines needed by Inkling-2-Mini.
+    pub fn new() -> io::Result<Self> {
+        let device = MTLCreateSystemDefaultDevice().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "No Metal GPU device available")
+        })?;
+        let queue = device.newCommandQueue().ok_or_else(|| {
+            io::Error::other("Failed to create Metal command queue")
+        })?;
+
+        let library = load_library(&device)?;
+
+        let mut me = Self {
+            device,
+            queue,
+            library,
+            pipelines: HashMap::new(),
+        };
+        me.precompile_all()?;
+        Ok(me)
+    }
+
+    /// Returns the human-readable Metal device name (e.g. `"Apple M2"`).
+    pub fn name(&self) -> String {
+        self.device.name().to_string()
+    }
+
+    /// Maximum single `MTLBuffer` length supported by this device (in bytes).
+    pub fn max_buffer_length(&self) -> usize {
+        self.device.maxBufferLength()
+    }
+
+    /// Fetches a precompiled pipeline state by kernel function name.
+    pub fn pipeline(&self, name: &str) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        self.pipelines
+            .get(name)
+            .unwrap_or_else(|| panic!("Missing Metal compute pipeline '{name}'"))
+    }
+
+    /// Returns the `matvec_*` pipeline for a given `GgmlType`.
+    pub fn matvec_pipeline(&self, ty: GgmlType) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        self.pipeline(matvec_kernel_name(ty))
+    }
+
+    /// Returns the `moe_gate_up_*` pipeline for a given `GgmlType`.
+    pub fn moe_gate_up_pipeline(
+        &self,
+        ty: GgmlType,
+    ) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        self.pipeline(moe_gate_up_kernel_name(ty))
+    }
+
+    /// Returns the `moe_down_*` pipeline for a given `GgmlType`.
+    pub fn moe_down_pipeline(&self, ty: GgmlType) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        self.pipeline(moe_down_kernel_name(ty))
+    }
+
+    fn precompile_all(&mut self) -> io::Result<()> {
+        let fixed_names = [
+            "embed_lookup_iq4_xs",
+            "rmsnorm_f32",
+            "copy_vec_f32",
+            "add_inplace_f32",
+            "softcap_inplace_f32",
+            "static_sconv_f32",
+            "dynamic_sconv_f32",
+            "attn_res_mix_f32",
+            "loop_ctrl_down_f16",
+            "loop_ctrl_apply_f16",
+            "moe_router_scores_f16",
+            "moe_router_top8_select_f32",
+            "moe_reduce_topk_f32",
+            "prepare_qkvr_and_append_kv_f32",
+            "decode_attention_f32",
+        ];
+        for name in fixed_names {
+            self.compile_one(name)?;
+        }
+
+        let types = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q8_0,
+            GgmlType::Q2_0,
+            GgmlType::NVFP4,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::IQ4XS,
+            GgmlType::IQ3XXS,
+            GgmlType::IQ2XXS,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2S,
+            GgmlType::IQ1S,
+        ];
+        for ty in types {
+            self.compile_one(matvec_kernel_name(ty))?;
+            self.compile_one(moe_gate_up_kernel_name(ty))?;
+            self.compile_one(moe_down_kernel_name(ty))?;
+        }
+        Ok(())
+    }
+
+    fn compile_one(&mut self, name: &str) -> io::Result<()> {
+        let ns_name = NSString::from_str(name);
+        let func = self.library.newFunctionWithName(&ns_name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Metal function '{name}' not found in library"),
+            )
+        })?;
+        let pso = self
+            .device
+            .newComputePipelineStateWithFunction_error(&func)
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "Failed to build pipeline '{name}': {}",
+                    e.localizedDescription()
+                ))
+            })?;
+        self.pipelines.insert(name.to_string(), pso);
+        Ok(())
+    }
+}
+
+fn load_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> io::Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
+    if let Some(path) = option_env!("INKLING_METALLIB") {
+        if std::path::Path::new(path).exists() {
+            let ns_path = NSString::from_str(path);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            if let Ok(lib) = device.newLibraryWithURL_error(&url) {
+                return Ok(lib);
+            }
+        }
+    }
+
+    // Fallback: compile concatenated Metal source at runtime via Metal's JIT compiler.
+    let mut full_src = String::with_capacity(
+        DEQUANT_SRC.len() + OPS_SRC.len() + MOE_SRC.len() + ATTN_SRC.len() + 64,
+    );
+    full_src.push_str(DEQUANT_SRC);
+    full_src.push('\n');
+    full_src.push_str(OPS_SRC);
+    full_src.push('\n');
+    full_src.push_str(MOE_SRC);
+    full_src.push('\n');
+    full_src.push_str(ATTN_SRC);
+
+    let ns_src = NSString::from_str(&full_src);
+    device
+        .newLibraryWithSource_options_error(&ns_src, None)
+        .map_err(|e| {
+            io::Error::other(format!(
+                "Metal shader compilation failed:\n{}",
+                e.localizedDescription()
+            ))
+        })
+}
+
+pub fn matvec_kernel_name(ty: GgmlType) -> &'static str {
+    match ty {
+        GgmlType::F32 => "matvec_f32",
+        GgmlType::F16 => "matvec_f16",
+        GgmlType::BF16 => "matvec_bf16",
+        GgmlType::Q8_0 => "matvec_q8_0",
+        GgmlType::Q2_0 => "matvec_q2_0",
+        GgmlType::NVFP4 => "matvec_nvfp4",
+        GgmlType::Q4K => "matvec_q4_k",
+        GgmlType::Q5K => "matvec_q5_k",
+        GgmlType::Q6K => "matvec_q6_k",
+        GgmlType::IQ4XS => "matvec_iq4_xs",
+        GgmlType::IQ3XXS => "matvec_iq3_xxs",
+        GgmlType::IQ2XXS => "matvec_iq2_xxs",
+        GgmlType::IQ2XS => "matvec_iq2_xs",
+        GgmlType::IQ2S => "matvec_iq2_s",
+        GgmlType::IQ1S => "matvec_iq1_s",
+        other => panic!("Unsupported Metal matvec GgmlType: {other:?}"),
+    }
+}
+
+pub fn moe_gate_up_kernel_name(ty: GgmlType) -> &'static str {
+    match ty {
+        GgmlType::F32 => "moe_gate_up_f32",
+        GgmlType::F16 => "moe_gate_up_f16",
+        GgmlType::BF16 => "moe_gate_up_bf16",
+        GgmlType::Q8_0 => "moe_gate_up_q8_0",
+        GgmlType::Q2_0 => "moe_gate_up_q2_0",
+        GgmlType::NVFP4 => "moe_gate_up_nvfp4",
+        GgmlType::Q4K => "moe_gate_up_q4_k",
+        GgmlType::Q5K => "moe_gate_up_q5_k",
+        GgmlType::Q6K => "moe_gate_up_q6_k",
+        GgmlType::IQ4XS => "moe_gate_up_iq4_xs",
+        GgmlType::IQ3XXS => "moe_gate_up_iq3_xxs",
+        GgmlType::IQ2XXS => "moe_gate_up_iq2_xxs",
+        GgmlType::IQ2XS => "moe_gate_up_iq2_xs",
+        GgmlType::IQ2S => "moe_gate_up_iq2_s",
+        GgmlType::IQ1S => "moe_gate_up_iq1_s",
+        other => panic!("Unsupported Metal MoE gate_up GgmlType: {other:?}"),
+    }
+}
+
+pub fn moe_down_kernel_name(ty: GgmlType) -> &'static str {
+    match ty {
+        GgmlType::F32 => "moe_down_f32",
+        GgmlType::F16 => "moe_down_f16",
+        GgmlType::BF16 => "moe_down_bf16",
+        GgmlType::Q8_0 => "moe_down_q8_0",
+        GgmlType::Q2_0 => "moe_down_q2_0",
+        GgmlType::NVFP4 => "moe_down_nvfp4",
+        GgmlType::Q4K => "moe_down_q4_k",
+        GgmlType::Q5K => "moe_down_q5_k",
+        GgmlType::Q6K => "moe_down_q6_k",
+        GgmlType::IQ4XS => "moe_down_iq4_xs",
+        GgmlType::IQ3XXS => "moe_down_iq3_xxs",
+        GgmlType::IQ2XXS => "moe_down_iq2_xxs",
+        GgmlType::IQ2XS => "moe_down_iq2_xs",
+        GgmlType::IQ2S => "moe_down_iq2_s",
+        GgmlType::IQ1S => "moe_down_iq1_s",
+        other => panic!("Unsupported Metal MoE down GgmlType: {other:?}"),
+    }
+}

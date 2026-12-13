@@ -196,3 +196,152 @@ When our first full forward pass disagreed with `llama.cpp`, guessing which of t
 | **M4 -> `rayon`** | Single-thread prefill was **0.19 tok/s** (26.35 s) | Serial `quant::matvec` left 7/8 M2 cores idle | Row-parallel `out.par_iter_mut()` (`out_dim >= 64`) -> **`0.66 tok/s` (7.61 s)**, bit-identical |
 | **Step 0b/0c** | `f32` dequant matvec drifted from `llama.cpp` CPU (`KL = 9.42e-3`) & stayed at `0.66 tok/s` | `llama.cpp` quantizes activations (`Q8_K`/`Q8_0`) and runs integer NEON dot products directly on packed weights | Ported exact integer `vec_dot` kernels to `src/quant/int_dot.rs` -> **`bit-exact=1.0000`** on `ffn_moe_down-0` AND **`2.46 tok/s` (2.03 s, ~400 ms/tok)** |
 | **Tooling** | `llama-completion` aborted on Inkling-2 chat template; Python `gguf` v0.19.0 threw `ValueError: np.uint32(42)` | Inkling-2 uses HF's `{% generation %}` Jinja tag; `gguf` enum lags newer GGML quant IDs | Pass `-no-cnv` to `llama-completion`; read GGUF KV with Python `struct`; strip `{% generation %}` before `minijinja` in M5 |
+| **M5** | Local KV caches grew unboundedly & relative bias broke if slots wrapped; `minijinja` rejected HF `{% generation %}` tags | Standard `Vec` caches waste RAM on 40 local visits; `dist` must use `pos - abs_pos` instead of array index; BPE split `<\|message_user\|>` into subwords | Added `KvStore::{Ring(1024), Grow(4096)}` storing `(k, v, abs_pos)`, atomic special-token splitting, and `minijinja` tag stripper -> **32/32 greedy parity** (`2.12 tok/s` CPU) |
+| **M6** | CPU decode maxed out at **~2.1 tok/s** (~472 ms/tok) even on 8 cores | Decode is memory-bandwidth bound (~100 GB/s on M2 GPU vs ~20 GB/s CPU streaming) and MoE routing would stall if read back to CPU | Built zero-copy Metal backend (`newBufferWithBytesNoCopy`), 15 SIMD-group quant matvecs, GPU-native top-8 MoE (zero CPU readback), online-softmax attention + sink, all in **1 command buffer** -> **`7.18 tok/s` (17.3 GB/s)**, `cos = 1.000000`, **32/32 parity** |
+| **M6.1** | Initial Metal decode only used **17.3%** of M2 bandwidth (`7.18 tok/s`) | `constant IqGrids` serialized 16 KB `iq1s_grid` lookups; 1 row/SIMD re-read `x` twice for gate+up; `loop_ctrl` ran on 1 single TG | Moved `IqGrids` to `device const`, added dual-row `dot_row2_*` + `float4` loads + fused MoE `gate+up`, parallelized `loop_ctrl` (16–18 TGs), added `--profile` -> **`12.47 tok/s` (30.2 GB/s, +70%)** |
+| **M6.2** | `--profile` showed router took `8.43 ms` (`6.7 GB/s`), `loop_ctrl` read `226.5 MB` F32, and low-bit MoE (`IQ1S`/`Q2_0`) hit `15–22 GB/s` | Router ran on 1 TG in F32; low-bit quants (0.20–0.32 B/wt) hit M2's FP32 ALU ceiling (`36 FLOP/byte`) | Split router into 16-TG F16 scores + top-8 select, moved `loop_ctrl` to F16 (`113.2 MB`), switched low-bit inner dots to 2× FP16 `half4`/`half2` ALU + quad-row `dot_row4_q2_0` -> **`13.28 tok/s` (31.7 GB/s)** |
+| **M6.3** | Router top-8 took `5.34 ms` on 1 thread; `loop_ctrl` did `copy_vec` round-trips; `Q2_0`/`Q8_0`/`Q6_K`/IQ kernels had low lane/row amortization | Serial 1,024-iter top-8 scan; uncoalesced `loop_ctrl_apply`; 1-block/lane `Q2_0` left 28/32 lanes idle | 32-lane SIMD `simd_max`/`simd_min` top-8 (`5.34 -> 1.42 ms`), in-place coalesced `loop_ctrl_apply_f16` (`4.76 -> 3.09 ms`), ALU `ksign_7to8`, quad-row `Q8_0`/`Q6_K`/`IQ4_XS`/IQ Gate+Up + 8-lane `Q2_0` -> **`15.78 tok/s` (37.6 GB/s)** |
+| **M6.4** | Experimenting with per-TG SRAM `tg_grid`/`tg_x` copies + `packed_char4` *regressed* to `15.22 tok/s` (`64.49 ms`) | 576 TGs × 2–16 KB SRAM copies added ~74+ MB of redundant reads & cut occupancy; 1-byte `packed_char4` slowed loads | Reverted SRAM copies & `packed_char4`, kept `float4` `rmsnorm`/`attn_res_mix`, quad-row `Q4_K`/`Q5_K`, and register-only 8-lane `uint16` `moe_down_q2_0` -> **`16.33 tok/s` (39.1 GB/s)** |
+
+---
+
+## Stage 5 (M5): Turning a One-Token Forward Pass into a Real Streaming Chat Engine (CPU)
+
+Once a single forward pass matched `llama.cpp`, we still couldn't actually *talk* to the model. Here's what we ran into building the real decode loop.
+
+### 5.1 Why 40 of our 48 KV caches should NEVER grow past 1,024 tokens (`KvStore::Ring`)
+- **The naive trap**: In M4, every one of the 48 visits stored its K and V history in an ever-growing `Vec<f32>`. At 4,096 tokens, 48 visits × 4,096 × 1,024 × 2 (K+V) × 4 bytes = **1.6 GB** of RAM — and it grows forever!
+- **What Inkling-2 actually does**: `sliding_window_pattern` marks **40 visits as local** (they only ever look back `1,024` tokens!) and only **8 visits as global** (layers `5, 23`, and `11, 17` across 3 loop passes).
+- **The subtle bug we avoided**: Once a 1,024-slot ring buffer wraps around at token `1,024`, array index `0` is no longer token `0` — it's token `1,024`! If attention computes `dist = pos - idx`, your relative position bias table (`attn_rel_bias`) immediately scrambles at token `1,024`.
+- **The fix (`src/model/kv_cache.rs`)**: Store `(k, v, abs_pos)` in `KvStore::Ring { cap: 1024, ... }` and compute `dist = pos - abs_pos` directly. We wrote a unit test (`ring_matches_grow_across_1024_boundary`) proving `Ring(1024)` is **bit-identical** to an unbounded `Grow` cache at `pos = 1023, 1024, 1025`.
+
+### 5.2 Special tokens & HuggingFace's `{% generation %}` Jinja surprise
+- **Two things that silently break chat mode**:
+  1. **Broken special tokens**: If you pass `"<|message_user|>What is the capital of France?<|end_message|>"` into a plain BPE tokenizer, it chops `<|message_user|>` into `<`, `|`, `message`, `_`, `user`, `|`, `>` instead of token ID `200000`! We updated `src/tokenizer.rs` to split out all special tokens (`token_type` 3/4 + `<|...|>`) with longest-match *before* BPE.
+  2. **Jinja crash**: Inkling-2's `tokenizer.chat_template` in GGUF uses HuggingFace's custom `{%- generation -%}` / `{%- endgeneration -%}` tags (which even crashed `llama-completion`!). In `src/chat.rs`, we strip those tags before handing the template to `minijinja` and wire up `StopCriteria` on `200006` (`<|content_model_end_sampling|>`) and `200010` (`<|end_message|>`).
+- **Real verified M5 output on our M2 Air**:
+  ```bash
+  # Raw completion (32/32 greedy tokens matched llama.cpp token-for-token!)
+  cargo run --release -- --emu --greedy -n 32 "The capital of France is"
+  # -> prefill: 5 tok in 6252.6 ms (0.80 tok/s) | decode: 32 tok (31 fwd) in 15894.3 ms (512.7 ms/tok, 1.95 tok/s)
+
+  # Chat mode with thinking tags rendered from GGUF chat_template
+  cargo run --release -- --emu --chat --greedy -n 64 "What is the capital of France?"
+  # -> <|message_model|><|content_thinking|>The user asks a simple factual question: "What is the capital of France?"...
+  # -> prefill: 22 tok in 13013.8 ms (1.69 tok/s) | decode: 64 tok (63 fwd) in 29735.3 ms (472.0 ms/tok, 2.12 tok/s)
+  ```
+
+---
+
+## Stage 6 (M6): Moving Decode to the M2 GPU (Metal)
+
+### 6.1 Why CPU stops at ~2 tok/s and why Metal unlocks 20–30+ tok/s
+- **The physics of single-token decode**: Generating 1 token in Inkling-2-Mini streams **~2.47 GB** of active weights per token (all attention projections + 8 of 128 MoE experts × 48 visits + F16 loop controllers & routers + 200k-row unembedding).
+  - Our 8-core M2 CPU only sustains ~15–20 GB/s across quantized decode kernels -> **~2.0 tok/s** (~472–512 ms/tok).
+  - The M2 Air's GPU shares the exact same unified memory at **100 GB/s** peak (with **3.6 TFLOP/s FP32** and **7.2 TFLOP/s FP16** compute). At 60–75% sustained bandwidth (60–75 GB/s), 1 token takes **~33–41 ms (24–30 tok/s)**.
+
+### 6.2 Architecture of our Metal backend (file-by-file map)
+
+We split the Metal backend cleanly into **3 Rust host files** (`src/metal/`) and **5 Metal shader files** (`kernels/`), using `objc2-metal` directly (zero C++ wrapper dependencies):
+
+| File | Role | Key Mechanisms |
+|---|---|---|
+| `build.rs` + `src/metal/device.rs` | Shader compilation & pipeline cache | Concatenates all 5 `.metal` files in order (`dequant` -> `ops` -> `matvec` -> `moe` -> `attention`). Tries `xcrun metal` at build time for an AOT `.metallib`; if Xcode's Metal CLI isn't installed (our M2 Air has Command Line Tools only), `MetalDevice::new()` compiles the embedded MSL string at runtime via `newLibraryWithSource` in ~150 ms and pre-warms all `MTLComputePipelineState`s into a `HashMap`. |
+| `src/metal/buffers.rs` | Zero-copy weights, packed arenas, scratch & KV state | `ZeroCopyWeights` (`newBufferWithBytesNoCopy` over `mmap`), `IqGrids` (~32 KB codebook buffer), `F32ArenaBuilder` (norms, convs, biases, clip scales), `F16ArenaBuilder` (routers & loop controllers at half size), `MetalScratch` (reusable activation buffers), and `MetalState` (40 local 1,024-slot rings + 8 global `max_ctx` KV caches + 4 short-conv histories per visit). |
+| `src/metal/graph.rs` | 48-visit GPU graph encoder & profiler | `forward_token` encodes **all 48 visits + unembed + softcap into ONE `MTLCommandBuffer`** and **ONE `MTLComputeCommandEncoder`**. Also provides `forward_token_traced` (commits after every visit for `--check` cosine audits) and `profile_token` (times each stage with `cmd.GPUStartTime()`/`cmd.GPUEndTime()` for `--profile`). |
+| `kernels/dequant.metal` | Dequantize-on-the-fly dot products (`dot_row2_*` & `dot_row4_q2_0`) | All 15 GGML formats (`F32`, `F16`, `BF16`, `Q8_0`, `Q2_0`, `NVFP4`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`) computed directly from compressed bytes with 32-lane SIMD reductions. |
+| `kernels/matvec.metal` | Dense projections & GPU embedding lookup | `embed_lookup_iq4_xs` + 15 `matvec_<fmt>` kernels for Q/K/V/Rel/Gate/Sink/Output/Unembed (4 SIMDs × 2 rows = 8 output rows per threadgroup). |
+| `kernels/moe.metal` | Zero-readback sparse MoE pipeline | `moe_router_scores_f16` (16 TGs) -> `moe_router_top8_select_f32` -> fused `moe_gate_up_<fmt>` (SiTU + expert scale) -> `moe_down_<fmt>` (quad-row `Q2_0`) -> `moe_reduce_topk_f32`. |
+| `kernels/attention.metal` | Inkling-2 NoPE + relative bias + sink attention | `prepare_qkvr_and_append_kv_f32` (L2 clip Q/K/R, unit-norm V, log-length scaling, ring/grow KV append) + `decode_attention_f32` (online softmax initialized at sink + banded relative bias + sigmoid gate). |
+| `kernels/ops.metal` | Elementwise, norms, short-convs, AttnRes & loop ctrl | `rmsnorm_f32`, `static_sconv_f32`, `dynamic_sconv_f32`, `attn_res_mix_f32`, `loop_ctrl_down_f16`, `loop_ctrl_apply_f16`, `copy_vec_f32`, `add_inplace_f32`, `softcap_inplace_f32`. |
+
+### 6.3 Core Metal concepts that make this work on a 16 GB laptop
+
+#### 1. Zero-copy GPU weights (`newBufferWithBytesNoCopy`) & 16 KB page alignment
+- **The rookie mistake**: Copying 7.23 GiB of weights into a second GPU buffer doubles RAM usage to 14.5 GiB and triggers SSD swap on a 16 GB laptop.
+- **How Apple Silicon unified memory fixes this (`src/metal/buffers.rs`)**: CPU and GPU share the exact same physical LPDDR5 RAM. `device.newBufferWithBytesNoCopy_length_options_deallocator` wraps our existing `mmap` pointer directly as a `StorageModeShared` `MTLBuffer` with **0 bytes copied** — as long as both the base pointer and byte length are multiples of Apple Silicon's **16 KB (`16384`) VM page size**.
+- Because `7.23 GiB <= device.maxBufferLength()` on our M2 Air, all 744 quantized tensors live inside **one single zero-copy `MTLBuffer`**, and each `WeightRef` is just `(buf_idx: 0, offset: file_off, ty, byte_len)`. (If a smaller device has a tighter `maxBufferLength`, `bind_tensor` automatically falls back to 16 KB-aligned per-tensor NoCopy windows.)
+
+#### 2. Packed `F32Arena` & `F16Arena` (256-byte aligned)
+- Tiny tensors (norms, short-conv weights, biases, clip scales) are dequantized once at load time into one packed `F32ArenaBuilder` buffer aligned to 256 bytes per tensor. Medium dense matrices that are read every visit (`ffn_gate_inp` routers and `loop_*_ctrl_{down,forget,gain}` controllers) are packed into `F16ArenaBuilder` using `f32_to_f16`, cutting their memory footprint and bandwidth in **half** while keeping `1.000000` cosine similarity.
+
+#### 3. How Metal threads, threadgroups, and 32-lane SIMD groups map to GGML blocks
+- On Apple Silicon GPUs, threads execute in lockstep groups of **32 threads** called a **SIMD group** (NVIDIA calls this a *warp*). Threads in a SIMD group can sum across all 32 lanes in ~1 cycle via `simd_sum(acc)` without touching shared memory.
+- Every GGML K-quant and IQ super-block holds **256 weights** = `8 sub-blocks × 4 groups of 8 weights` = **32 groups**. That matches a 32-lane SIMD group 1-to-1: `ib = lane >> 2` (sub-block `0..7`) and `l = lane & 3` (group `0..3`)!
+- In `kernels/matvec.metal`, each threadgroup has **128 threads = 4 SIMD groups**. Each SIMD group computes **2 output rows** simultaneously (`dot_row2_*`), so every threadgroup produces **8 output rows** while loading the input activation vector `x` **once** into registers and reusing it across both rows (`x` loads amortized 2×).
+
+#### 4. Zero CPU readback during MoE & the 1-command-buffer design
+- **The GPU stall trap**: If you run the MoE router on the GPU, copy the 8 chosen `expert_ids` back to Rust on the CPU, and then dispatch those 8 experts, you flush the GPU pipeline **48 times per token**!
+- **How we avoid it (`kernels/moe.metal`)**: The router writes `expert_ids[8]` and `expert_weights[8]` directly into GPU scratch buffers. Then `moe_gate_up_*` and `moe_down_*` launch a 2D grid `(ceil(rows / rows_per_tg), top_k = 8, 1)` where `tg_id.y` (`0..7`) reads `uint exp_id = expert_ids[slot]` right on the GPU and indexes `w + exp_id * expert_bytes`. Because the CPU never needs to know which experts were picked, all **48 visits** encode into **ONE `MTLCommandBuffer`** — giving just **0.68–0.74 ms** of total CPU overhead per token!
+
+#### 5. Online softmax with a "free" attention sink (`kernels/attention.metal`)
+- Instead of allocating a `scores[seq_len + 1]` array per head, `decode_attention_f32` runs **online softmax** initialized to `m = sink_logits[h]`, `l = 1.0`, `acc = 0.0`. Because Inkling-2's virtual sink token has value `0.0`, starting online softmax at the sink automatically includes `exp(sink_logit)` in the denominator for any context length, using constant threadgroup memory!
+
+---
+
+### 6.4 Optimization Journal: M6 -> M6.4 (and what `--profile` taught us)
+
+We always verify every optimization pass with two commands:
+```bash
+# 1. Exactness gate: every single visit cos > 0.999 vs CPU f32 + 32/32 greedy token parity
+cargo run --release -- --backend metal --check
+
+# 2. Speed + per-stage GPU profiler (uses Metal hardware GPUStartTime/GPUEndTime)
+cargo run --release -- --backend metal --bench --profile --greedy -n 32 "The capital of France is"
+```
+
+#### Progression so far (Apple M2 Air, 16 GB, `"The capital of France is"`, 32 decode tokens)
+
+| Milestone | Decode Speed | `gpu p50` | `wall p50` | Effective BW (% of 100 GB/s) | Parity (`--check`) | Main Changes |
+|---|---|---|---|---|---|---|
+| **M5 (CPU, 8 threads)** | `1.95 tok/s` | — | `512.7 ms` | ~5 GB/s | 32/32 vs `llama.cpp` | `rayon` + integer `vec_dot` |
+| **M6 (Metal baseline)** | **`7.18 tok/s`** | `137.84 ms` | `138.52 ms` | `17.26 GB/s` (17.3%) | `cos = 1.000000`, **32/32** | First working 1-command-buffer Metal backend |
+| **M6.1 (BW + Fusion)** | **`12.47 tok/s`** | `78.56 ms` | `79.31 ms` | `30.23 GB/s` (30.2%) | `cos = 1.000000`, **32/32** | `IqGrids` `constant` -> `device const`, `dot_row2_*` + `float4`, fused MoE `gate+up`, multi-TG `loop_ctrl`, `--profile` |
+| **M6.2 (F16 + FP16 ALU)** | **`13.28 tok/s`** | `74.13 ms` | `74.87 ms` | `31.73 GB/s` (31.7%) | `cos = 1.000000`, **32/32** | Split 16-TG F16 router, F16 `loop_ctrl` (`226 -> 113 MB`), `half4`/`half2` 2× FP16 inner dots, quad-row `dot_row4_q2_0` |
+| **M6.3 (SIMD Top-8 + Quad-Row)** | **`15.78 tok/s`** | `62.47 ms` | `63.15 ms` | `37.61 GB/s` (37.6%) | `cos = 1.000000`, **32/32** | 32-lane SIMD router top-8, coalesced in-place `loop_ctrl_apply_f16`, ALU `ksign_7to8`, quad-row `Q8_0`/`Q6_K`/`IQ4_XS`/IQ Gate+Up, 8-lane `Q2_0` |
+| **M6.4 (Clean Wins)** | **`16.33 tok/s`** | `60.16 ms` | `60.93 ms` | `39.09 GB/s` (39.1%) | `cos = 1.000000`, **32/32** | Kept `float4` `rmsnorm`/`attn_res_mix`, quad-row `Q4_K`/`Q5_K`, register-only 8-lane `uint16` `moe_down_q2_0`; reverted regressive TG-SRAM & `packed_char4` |
+
+#### What jumped us +70% in M6.1 (7.18 -> 12.47 tok/s)
+1. **The Apple GPU `constant` cache trap (`IqGrids`)**: In M6, we bound `IqGrids` (~32 KB, including the 16 KB `iq1s_grid[2048]`) in Metal's `constant` address space. On Apple Silicon, `constant` memory is optimized for **uniform** accesses where all 32 lanes read the *same* address — divergent per-lane codebook lookups serialize through the constant cache! Moving `IqGrids` to `device const` immediately stopped that serialization.
+2. **Dual-row `dot_row2_*` + `float4` loads + fused MoE `gate+up`**: Processing 2 output rows per SIMD group halved activation loads for `x`, and fusing `moe_gate` + `moe_up` into a single pass over `x` (computing both `gate[row]` and `up[ffn_dim + row]` together before SiTU) eliminated a whole kernel launch + intermediate buffer round-trip on all 48 visits.
+3. **Multi-TG `loop_ctrl`**: Splitting the rank-64 loop controller from 1 threadgroup into 16 TGs (`down`) + 18 TGs (`apply`) spread work across all M2 GPU cores.
+
+#### Per-stage `--profile` comparison: M6.1 vs. M6.2 (1 warm decode token)
+
+| Stage | M6.1 `gpu_ms` | M6.1 `GB/s` | M6.2 `gpu_ms` | M6.2 `read_MB` | M6.2 `GB/s` | Calls | What Happened |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `00_embed` | `0.01` | `0.1` | `0.35` | `0.0` | `0.0` | 1 | Negligible |
+| `01_attn_res_norm` | `2.28` | `0.0` | `2.40` | `0.0` | `0.0` | 96 | Launch/small-TG overhead |
+| `02_loop_ctrl` | `5.04` | `44.9` | `4.76` | `113.2` | `23.8` | 48 | Bytes halved (`226.5 -> 113.2 MB`) but time barely moved! |
+| `03_attn_proj` | `21.98` | `56.2` | `22.91` | `1235.6` | `53.9` | 96 | **#1 slice (29.3% of GPU time)** |
+| `04_attn_core` | `0.98` | `3.6` | `3.11` | `14.5` | `4.7` | 48 | Scales with seq len (32 tok vs 4 tok) |
+| `05_moe_router` | `8.43` | `6.7` | `5.34` | `28.3` | `5.3` | 48 | `-3.09 ms`, **still 5.34 ms for only 28 MB!** |
+| `06_moe_gate_up_IQ1S` | `4.35` | `15.2` | `4.34` | `66.4` | `15.3` | 8 | Flat — 16 KB `iq1s_grid` L1 cache thrashing |
+| `06_moe_gate_up_IQ2S` | `2.18` | `24.9` | `1.65` | `54.4` | `33.0` | 4 | **+32% faster** from FP16 ALU |
+| `06_moe_gate_up_IQ2XS` | `5.19` | `26.0` | `4.78` | `135.0` | `28.3` | 11 | Modest win |
+| `06_moe_gate_up_IQ2XXS` | `11.02` | `24.8` | `10.10` | `273.7` | `27.1` | 25 | Still 12.9% of total time |
+| `07_moe_down_NVFP4` | `1.47` | `24.4` | `1.06` | `35.8` | `33.7` | 3 | **+38% faster** from FP16 ALU |
+| `07_moe_down_Q2_0` | `12.22` | `22.0` | `11.29` | `268.7` | `23.8` | 45 | Still 14.4% of total time |
+| `08_post_conv_small` | `2.70` | `0.0` | `2.11` | `0.0` | `0.0` | 96 | Small-kernel launch overhead |
+| `09_unembed_IQ4XS` | `4.22` | `58.2` | `4.12` | `246.1` | `59.7` | 1 | Already near 60 GB/s |
+| **TOTAL** | **`82.07 ms`** | **`31.7`** | **`78.32 ms`** | **`2471.9 MB`** | **`31.6`** | — | **13.28 tok/s steady (`gpu p50 = 74.13 ms`)** |
+
+#### Why M6.2 only gained +6.5% — three goldmine lessons from the `--profile` table
+This is why profiling beats guessing! Looking at the M6.2 table exposes **exact** hidden bottlenecks we never would have guessed:
+1. **Serial single-thread top-8 loop in `moe_router_top8_select_f32` (`05_moe_router`: 5.34 ms for only 28.3 MB = 5.3 GB/s!)**:
+   - We parallelized the router matvec across 16 TGs, which should take ~0.4 ms — yet `05_moe_router` still took **5.34 ms**! Why? Because `moe_router_top8_select_f32` runs an `8 × 128 = 1,024`-iteration serial scan on **one single thread (`if (tid == 0)`)** on every visit (48× per token). Parallelizing top-8 across the 128 threads (4 SIMD reductions) will wipe out ~4+ ms instantly.
+2. **SIMD lane under-utilization & uncoalesced stride-10 loads in `Q2_0` (`07_moe_down_Q2_0`: 11.29 ms @ 23.8 GB/s)**:
+   - `ffn_dim = 1152` has **`36` `Q2_0` blocks** (32 weights each, 10 bytes/block). With 1 block per lane across a 32-lane SIMD, iteration 0 uses all 32 lanes, and then **iteration 1 uses only 4 lanes while 28 lanes (87.5% of the SIMD!) sit completely idle**! Worse, 4 rows × 10-byte unaligned blocks causes non-coalesced memory transactions. Assigning **multiple lanes per block** (or loading `Q2_0` blocks into threadgroup memory / `2–4` lanes per 32-weight block) fixes both lane utilization and coalescing.
+3. **`03_attn_proj` (22.91 ms, 29.3% of total) + `02_loop_ctrl` (4.76 ms) dispatch & small-matrix overhead**:
+   - `03_attn_proj` fires **6–8 separate matvecs per visit** (`Q, K, V, Rel, Gate, Sink, dyn_k, dyn_v`) — including tiny 16-row (`attn_sink`) and 32-row (`dyn_k`/`dyn_v`) kernels that launch only 2–4 threadgroups and starve the GPU, plus `Q/Rel/Gate/Sink` all re-read `x_q` 4 separate times!
+   - `02_loop_ctrl` halved its weight reads (`226.5 -> 113.2 MB`) yet only dropped `0.28 ms` (`5.04 -> 4.76 ms`), proving it's bound by **144 separate kernel dispatches + `copy_vec` round-trips** (36 calls × 4 kernels each), not memory bandwidth. Writing `loop_ctrl_apply_f16` in-place and fusing `attn_res_mix` + `rmsnorm` removes ~200 tiny dispatches per token.
+
+#### What jumped us to 15.78 -> 16.33 tok/s in M6.3 & M6.4 (and two Apple M2 traps we caught)
+- **M6.3 wins (`13.28 -> 15.78 tok/s`, `-11.66 ms`)**:
+  - Replacing the serial single-thread top-8 loop with a **32-lane SIMD `simd_max`/`simd_min` scan** cut `05_moe_router` from **`5.34 ms -> 1.42 ms`** (`-3.92 ms`).
+  - Making `loop_ctrl_apply_f16` coalesced and in-place (deleting `ctrl_buf` and 144 `copy_vec` calls) cut `02_loop_ctrl` from **`4.76 ms -> 3.09 ms`** (`-1.67 ms`).
+  - Vectorized quad-row `Q8_0`/`Q6_K`/`IQ4_XS` + quad-row IQ Gate+Up + ALU `ksign_7to8` + 8-lane `Q2_0` shaved another **`-6.0 ms`** across `03_attn_proj`, `06_moe_gate_up_*`, and `07_moe_down_Q2_0` (`11.29 -> 8.40 ms`).
+- **M6.4 regression -> clean win (`15.22 -> 16.33 tok/s`, `gpu p50 = 60.16 ms`, `39.09 GB/s`)**:
+  - **Trap #1 (Threadgroup SRAM copies)**: Caching `iq*_grid` + `tg_x` in `threadgroup` SRAM per TG across 576 TGs *regressed* decode by 2 ms (`15.78 -> 15.22 tok/s`). Why? For `IQ1_S`, 576 TGs × 16 KB = **9.2 MB/visit** of redundant table copies (more than the 8.3 MB of actual expert weights!) plus lower GPU occupancy.
+  - **Trap #2 (`packed_char4` / `packed_uchar4`)**: 1-byte aligned packed loads compiled to slower byte loads on Apple M2 than our 2-byte aligned `load_u32_2aligned` helper.
+  - **What won**: Reverting both traps while keeping `float4` `rmsnorm_f32`/`attn_res_mix_f32`, quad-row `Q4_K`/`Q5_K` (16 rows/TG), and register-only 8-lane `uint16` `moe_down_q2_0` (zero `tg_x` barrier) pushed us to **`16.33 tok/s`** (**2.27×** faster than our M6 Metal baseline and **8.4×** faster than 8-core CPU!).

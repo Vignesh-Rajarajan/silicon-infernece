@@ -3,12 +3,18 @@ use std::io;
 
 use crate::gguf::{GgufFile, MetadataValue};
 
-/// Minimal GPT-2 byte-level BPE tokenizer loaded directly from GGUF metadata.
+/// Minimal GPT-2 byte-level BPE tokenizer loaded directly from GGUF metadata,
+/// with longest-match special-token splitting so chat control tokens (e.g.
+/// `<|message_user|>`, `<|content_text|>`, `<|end_message|>`, `<|content_model_end_sampling|>`)
+/// always encode as single token IDs.
 pub struct Tokenizer {
     pub id_to_token: Vec<String>,
     pub token_to_id: HashMap<String, u32>,
     pub merge_ranks: HashMap<(String, String), usize>,
     pub eos_token_id: u32,
+    pub eot_token_id: u32,
+    /// Special/control tokens sorted by descending length for greedy longest-match splitting.
+    special_tokens: Vec<(String, u32)>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
 }
@@ -36,6 +42,35 @@ impl Tokenizer {
             token_to_id.insert(tok.clone(), i as u32);
         }
 
+        // Identify special/control tokens from `tokenizer.ggml.token_type` (3=CONTROL, 4=USER_DEFINED)
+        // and fallback `<|...|>` pattern so chat markers always encode as atomic IDs.
+        let token_types: Option<Vec<i32>> = match gguf.metadata.get("tokenizer.ggml.token_type") {
+            Some(MetadataValue::Array(arr)) => Some(
+                arr.iter()
+                    .map(|v| v.as_u64().map(|x| x as i32).unwrap_or(1))
+                    .collect(),
+            ),
+            _ => None,
+        };
+
+        let mut special_tokens: Vec<(String, u32)> = Vec::new();
+        for (i, tok) in id_to_token.iter().enumerate() {
+            if tok.is_empty() {
+                continue;
+            }
+            let is_ctrl = token_types
+                .as_ref()
+                .and_then(|tt| tt.get(i))
+                .map(|&t| t == 3 || t == 4)
+                .unwrap_or(false);
+            let is_angle_special = tok.starts_with("<|") && tok.ends_with("|>") && tok.len() >= 5;
+            if is_ctrl || is_angle_special {
+                special_tokens.push((tok.clone(), i as u32));
+            }
+        }
+        // Longest-match first so overlapping special tokens never split prematurely.
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
         let mut merge_ranks = HashMap::new();
         if let Some(MetadataValue::Array(merges)) = gguf.metadata.get("tokenizer.ggml.merges") {
             merge_ranks.reserve(merges.len());
@@ -54,6 +89,12 @@ impl Tokenizer {
             .and_then(|v| v.as_u32())
             .unwrap_or(200006);
 
+        let eot_token_id = gguf
+            .metadata
+            .get("tokenizer.ggml.eot_token_id")
+            .and_then(|v| v.as_u32())
+            .unwrap_or(eos_token_id);
+
         let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
 
         Ok(Self {
@@ -61,17 +102,66 @@ impl Tokenizer {
             token_to_id,
             merge_ranks,
             eos_token_id,
+            eot_token_id,
+            special_tokens,
             byte_to_char,
             char_to_byte,
         })
     }
 
-    /// Encodes plain UTF-8 text into token IDs using greedy BPE merges.
+    /// Looks up the exact token ID for a vocabulary string (including special tokens).
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.token_to_id.get(token).copied()
+    }
+
+    /// Encodes UTF-8 text into token IDs, matching special/control tokens as single atomic IDs
+    /// and running greedy BPE merges on the plain text segments between them.
     pub fn encode(&self, text: &str) -> Vec<u32> {
         if text.is_empty() {
             return Vec::new();
         }
-        // Simple whitespace-preserving pre-split for Milestone 2 (full regex pre-tokenizer in Milestone 3).
+        if self.special_tokens.is_empty() || !text.contains("<|") {
+            return self.encode_plain(text);
+        }
+
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            // Find the earliest occurrence of any special token (tie-broken by longest match).
+            let mut earliest: Option<(usize, usize, u32)> = None;
+            for (st, id) in &self.special_tokens {
+                if let Some(pos) = rest.find(st.as_str()) {
+                    let replace = match earliest {
+                        None => true,
+                        Some((best_pos, best_len, _)) => {
+                            pos < best_pos || (pos == best_pos && st.len() > best_len)
+                        }
+                    };
+                    if replace {
+                        earliest = Some((pos, st.len(), *id));
+                    }
+                }
+            }
+
+            if let Some((pos, len, id)) = earliest {
+                if pos > 0 {
+                    ids.extend(self.encode_plain(&rest[..pos]));
+                }
+                ids.push(id);
+                rest = &rest[pos + len..];
+            } else {
+                ids.extend(self.encode_plain(rest));
+                break;
+            }
+        }
+        ids
+    }
+
+    /// Encodes plain UTF-8 text (no special tokens) using greedy BPE merges.
+    fn encode_plain(&self, text: &str) -> Vec<u32> {
+        if text.is_empty() {
+            return Vec::new();
+        }
         let mut chunks: Vec<String> = Vec::new();
         let mut cur = String::new();
         for ch in text.chars() {

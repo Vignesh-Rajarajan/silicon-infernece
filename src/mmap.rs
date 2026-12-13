@@ -24,6 +24,10 @@ extern "C" {
 }
 
 /// Zero-dependency read-only memory map for instant, zero-copy GGUF tensor access.
+///
+/// On Apple Silicon (macOS arm64), `mmap` returns a 16 KB page-aligned pointer and maps
+/// full 16 KB pages up to `ceil(len / 16384) * 16384`, which allows Metal's
+/// `newBufferWithBytesNoCopy` to wrap the entire 7.23 GiB file with zero copies.
 pub struct MmapFile {
     ptr: *const u8,
     len: usize,
@@ -61,8 +65,36 @@ impl MmapFile {
         Ok(Self { ptr, len })
     }
 
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Returns the byte offset from the start of the mapped file and metadata for `name`.
+    pub fn tensor_offset(&self, gguf: &GgufFile, name: &str) -> io::Result<(usize, TensorInfo)> {
+        let info = gguf.tensor(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("Tensor not found: {name}"))
+        })?;
+        let start = (gguf.data_offset + info.offset) as usize;
+        let end = start + info.byte_size as usize;
+        if end > self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("Tensor '{}' exceeds mapped file bounds", info.name),
+            ));
+        }
+        Ok((start, info.clone()))
     }
 
     /// Returns a zero-copy byte slice for a tensor's raw weight data.

@@ -2,12 +2,40 @@
 name = "inkling-rs"
 version = "0.1.0"
 edition = "2021"
+default-run = "inkling-rs"
 description = "Custom Rust inference engine for Inkling-2-Mini (inkling2_loop) on Apple Silicon"
 
 [dependencies]
 # Parallelizes quantized matvec across output rows while keeping per-row dot-product
 # summation order identical to single-threaded execution (bit-exact parity check).
 rayon = "1"
+# Renders HuggingFace Jinja2 `tokenizer.chat_template` metadata from GGUF.
+minijinja = { version = "2", features = ["builtins", "json", "loader", "macros"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSError",
+    "NSString",
+    "NSURL",
+] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }
 
 [profile.release]
 opt-level = 3
