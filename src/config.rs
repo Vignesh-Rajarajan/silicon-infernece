@@ -1,6 +1,12 @@
+use std::env;
+use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
 
 use crate::gguf::GgufFile;
+use crate::model::kv_cache::DEFAULT_MAX_CTX;
 
 /// Strongly-typed Inkling-2-Mini (`inkling2_loop`) architecture configuration
 /// parsed directly from GGUF metadata keys.
@@ -172,4 +178,299 @@ fn missing_key(key: &str) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("Missing required GGUF metadata key: {key}"),
     )
+}
+
+/// Default reference dump directory used by `compare`, `dump_ref`, and parity tests.
+pub const DEFAULT_REF_DIR: &str = "golden/ref";
+
+/// Optional JSON configuration file loaded by the CLI, server, tools, and tests.
+///
+/// Discovery order (first match wins):
+/// 1. Explicit `--config <path>` CLI flag (error if missing/invalid)
+/// 2. `$INKLING_CONFIG` environment variable (error if missing/invalid)
+/// 3. `./inkling.json`
+/// 4. `$XDG_CONFIG_HOME/inkling-rs/config.json` (or `$HOME/.config/inkling-rs/config.json`)
+///
+/// Runtime precedence is always: **CLI flags > `INKLING_*` env vars > config file > defaults**.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    pub model_path: Option<String>,
+    pub backend: Option<String>,
+    pub ctx_size: Option<usize>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub max_tokens: Option<usize>,
+    pub system_prompt: Option<String>,
+    pub reasoning_effort: Option<f32>,
+    pub temp: Option<f32>,
+    pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub rep_penalty: Option<f32>,
+    pub seed: Option<u64>,
+    pub emu: Option<bool>,
+    pub hide_thinking: Option<bool>,
+    pub raw_tags: Option<bool>,
+    pub ref_dir: Option<String>,
+    pub peak_bw_gbs: Option<f64>,
+}
+
+/// Expands a leading `~` or `~/` to `$HOME`.
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+/// Returns the default user-level config file path (`$XDG_CONFIG_HOME/inkling-rs/config.json`
+/// or `$HOME/.config/inkling-rs/config.json`).
+pub fn user_config_path() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("inkling-rs").join("config.json"));
+        }
+    }
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|home| PathBuf::from(home).join(".config").join("inkling-rs").join("config.json"))
+}
+
+impl RuntimeConfig {
+    /// Loads `RuntimeConfig` from an explicit path, `$INKLING_CONFIG`, `./inkling.json`, or
+    /// the XDG/user config directory. Missing default locations silently return `Default::default()`,
+    /// while an explicitly requested config path returns an error if unreadable or invalid JSON.
+    pub fn load(explicit_path: Option<&Path>) -> io::Result<Self> {
+        let explicit = explicit_path
+            .map(|p| expand_tilde(&p.to_string_lossy()))
+            .or_else(|| {
+                env::var("INKLING_CONFIG")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| expand_tilde(&s))
+            });
+
+        if let Some(path) = explicit {
+            return Self::from_file(&path);
+        }
+
+        let local = PathBuf::from("inkling.json");
+        if local.is_file() {
+            return Self::from_file(&local);
+        }
+
+        if let Some(user_cfg) = user_config_path() {
+            if user_cfg.is_file() {
+                return Self::from_file(&user_cfg);
+            }
+        }
+
+        Ok(Self::default())
+    }
+
+    pub fn from_file(path: &Path) -> io::Result<Self> {
+        let raw = fs::read_to_string(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Failed to read config file '{}': {e}", path.display()),
+            )
+        })?;
+        serde_json::from_str(&raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid JSON in config file '{}': {e}", path.display()),
+            )
+        })
+    }
+
+    /// Resolves the GGUF model path using precedence: CLI arg > `$INKLING_MODEL` > config file.
+    pub fn resolve_model_path(&self, cli_model: Option<&str>) -> io::Result<PathBuf> {
+        let raw = cli_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                env::var("INKLING_MODEL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.model_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+
+        match raw {
+            Some(p) => Ok(expand_tilde(&p)),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Model path not configured. Provide one via:\n  \
+                 1. CLI flag:   -m / --model /path/to/model.gguf\n  \
+                 2. Env var:    export INKLING_MODEL=/path/to/model.gguf\n  \
+                 3. Config:     \"model_path\" in ./inkling.json or ~/.config/inkling-rs/config.json (see inkling.example.json)",
+            )),
+        }
+    }
+
+    /// Resolves context window size (CLI > `$INKLING_CTX_SIZE` > config file > `DEFAULT_MAX_CTX`).
+    pub fn resolve_ctx_size(&self, cli_ctx: Option<usize>) -> io::Result<usize> {
+        if let Some(v) = cli_ctx {
+            return validate_ctx_size(v);
+        }
+        if let Ok(raw) = env::var("INKLING_CTX_SIZE") {
+            if !raw.trim().is_empty() {
+                let v = raw.trim().parse::<usize>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Invalid INKLING_CTX_SIZE='{raw}' (expected positive integer)"),
+                    )
+                })?;
+                return validate_ctx_size(v);
+            }
+        }
+        if let Some(v) = self.ctx_size {
+            return validate_ctx_size(v);
+        }
+        Ok(DEFAULT_MAX_CTX)
+    }
+
+    /// Resolves the reference dump directory (CLI > `$INKLING_REF_DIR` > config file > `golden/ref`).
+    pub fn resolve_ref_dir(&self, cli_ref_dir: Option<&str>) -> PathBuf {
+        let raw = cli_ref_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                env::var("INKLING_REF_DIR")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.ref_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| DEFAULT_REF_DIR.to_string());
+        expand_tilde(&raw)
+    }
+}
+
+fn validate_ctx_size(v: usize) -> io::Result<usize> {
+    if v < 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("ctx_size must be at least 16, got {v}"),
+        ));
+    }
+    Ok(v)
+}
+
+/// Convenience helper for binaries, examples, and tests to resolve the GGUF model path
+/// via CLI > `$INKLING_MODEL` > config file (`inkling.json` / `~/.config/inkling-rs/config.json`).
+pub fn resolve_model_path(
+    cli_model: Option<&str>,
+    explicit_config: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let cfg = RuntimeConfig::load(explicit_config)?;
+    cfg.resolve_model_path(cli_model)
+}
+
+/// Convenience helper to resolve the reference dump directory (`golden/ref` by default).
+pub fn resolve_ref_dir(
+    cli_ref_dir: Option<&str>,
+    explicit_config: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let cfg = RuntimeConfig::load(explicit_config)?;
+    Ok(cfg.resolve_ref_dir(cli_ref_dir))
+}
+
+/// Helper to read an optional boolean environment variable (`1`/`true`/`yes` vs `0`/`false`/`no`).
+pub fn env_bool(key: &str) -> Option<bool> {
+    let raw = env::var(key).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tilde_uses_home() {
+        let home = env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            assert_eq!(
+                expand_tilde("~/models/test.gguf"),
+                PathBuf::from(&home).join("models/test.gguf")
+            );
+            assert_eq!(expand_tilde("~"), PathBuf::from(&home));
+        }
+        assert_eq!(expand_tilde("/abs/model.gguf"), PathBuf::from("/abs/model.gguf"));
+    }
+
+    #[test]
+    fn runtime_config_parses_partial_json() {
+        let json = r#"{
+            "model_path": "~/models/model.gguf",
+            "host": "0.0.0.0",
+            "port": 9090,
+            "ctx_size": 8192,
+            "peak_bw_gbs": 200.0
+        }"#;
+        let cfg: RuntimeConfig = serde_json::from_str(json).expect("valid json");
+        assert_eq!(cfg.model_path.as_deref(), Some("~/models/model.gguf"));
+        assert_eq!(cfg.host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(cfg.port, Some(9090));
+        assert_eq!(cfg.ctx_size, Some(8192));
+        assert_eq!(cfg.peak_bw_gbs, Some(200.0));
+        assert_eq!(cfg.backend, None);
+    }
+
+    #[test]
+    fn cli_model_overrides_config_model() {
+        let cfg = RuntimeConfig {
+            model_path: Some("/from/config.gguf".to_string()),
+            ..Default::default()
+        };
+        let resolved = cfg
+            .resolve_model_path(Some("/from/cli.gguf"))
+            .expect("should resolve");
+        assert_eq!(resolved, PathBuf::from("/from/cli.gguf"));
+    }
+
+    #[test]
+    fn missing_explicit_config_returns_error() {
+        let err = RuntimeConfig::load(Some(Path::new("/nonexistent/inkling-config-12345.json")))
+            .expect_err("explicit missing config must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
 }

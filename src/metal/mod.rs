@@ -48,14 +48,22 @@ impl MetalTokenStats {
         (self.bytes_read as f64) / (self.gpu_ms * 1e6)
     }
 
-    /// Percentage of M2 Air's 100 GB/s peak bandwidth achieved (using GPU time if available).
+    /// Percentage of M2 Air's default 100 GB/s peak bandwidth achieved (using GPU time if available).
     pub fn pct_peak(&self) -> f64 {
+        self.pct_peak_of(M2_PEAK_BW_GBS)
+    }
+
+    /// Percentage of a configured peak memory bandwidth (`peak_bw_gbs`) achieved.
+    pub fn pct_peak_of(&self, peak_bw_gbs: f64) -> f64 {
+        if peak_bw_gbs <= 0.0 {
+            return 0.0;
+        }
         let bw = if self.gpu_ms > 0.0 {
             self.gpu_gb_s()
         } else {
             self.wall_gb_s()
         };
-        (bw / M2_PEAK_BW_GBS) * 100.0
+        (bw / peak_bw_gbs) * 100.0
     }
 }
 

@@ -1,6 +1,8 @@
 /target
 /.venv
 .DS_Store
+.env
+inkling.json
 golden/*.bin
 golden/ref/
 tools/dump_ref

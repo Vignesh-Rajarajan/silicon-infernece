@@ -8,13 +8,11 @@
 use std::fs;
 use std::path::Path;
 
+use inkling_rs::config::resolve_model_path;
 use inkling_rs::gguf::{GgmlType, GgufFile};
 use inkling_rs::mmap::MmapFile;
 use inkling_rs::quant;
 use inkling_rs::quant::fp4::{bf16_to_f32, f16_to_f32, ue4m3_to_f32_half};
-
-const DEFAULT_MODEL_PATH: &str =
-    "/Users/vignesh/Desktop/infer-engine/inkling-gguf/Inkling-2-Mini-UD-IQ1_S.gguf";
 
 #[test]
 fn test_scalar_float_converters() {
@@ -91,8 +89,26 @@ fn test_against_python_gguf_oracle() {
         return;
     }
 
-    let gguf = GgufFile::open(DEFAULT_MODEL_PATH, false).expect("Failed to open GGUF");
-    let mmap = MmapFile::open(DEFAULT_MODEL_PATH).expect("Failed to mmap GGUF");
+    let model_path = match resolve_model_path(None, None) {
+        Ok(p) if p.is_file() => p,
+        Ok(p) => {
+            eprintln!(
+                "Skipping golden oracle test (configured model '{}' not found).",
+                p.display()
+            );
+            return;
+        }
+        Err(_) => {
+            eprintln!(
+                "Skipping golden oracle test (INKLING_MODEL not set and no inkling.json configured). \
+                 Set INKLING_MODEL=/path/to/model.gguf to run full oracle checks."
+            );
+            return;
+        }
+    };
+
+    let gguf = GgufFile::open(&model_path, false).expect("Failed to open GGUF");
+    let mmap = MmapFile::open(&model_path).expect("Failed to mmap GGUF");
     let manifest = fs::read_to_string(manifest_path).expect("Failed to read golden/manifest.txt");
 
     let mut checked = 0usize;

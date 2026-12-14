@@ -488,9 +488,15 @@ impl<'a> MetalModel<'a> {
         })
     }
 
-    /// Allocates a fresh GPU sequence state (KV caches + conv histories).
+    /// Allocates a fresh GPU sequence state (KV caches + conv histories) with the default context limit.
     pub fn new_state(&self) -> io::Result<MetalState> {
         MetalState::new(&self.dev.device, &self.cfg)
+    }
+
+    /// Allocates a fresh GPU sequence state with an explicit global KV context limit (clamped to `cfg.context_length`).
+    pub fn new_state_with_max_ctx(&self, max_ctx: usize) -> io::Result<MetalState> {
+        let clamped = max_ctx.min(self.cfg.context_length).max(16);
+        MetalState::with_max_ctx(&self.dev.device, &self.cfg, clamped)
     }
 
     /// Runs one token through all 48 layer visits on the Metal GPU in a **single command buffer**,

@@ -8,18 +8,54 @@ quantization type supported by the installed `gguf` package, writing golden floa
 reference vectors into `golden/` for `cargo test`.
 
 Usage:
-    .venv/bin/python scripts/generate_oracle.py
+    INKLING_MODEL=/path/to/model.gguf .venv/bin/python scripts/generate_oracle.py
+    # or: .venv/bin/python scripts/generate_oracle.py /path/to/model.gguf
     cargo test --release -- --nocapture
 """
 
+import json
 import os
 import struct
 import sys
 import numpy as np
 import gguf
 
-DEFAULT_MODEL = "/Users/vignesh/Desktop/infer-engine/inkling-gguf/Inkling-2-Mini-UD-IQ1_S.gguf"
-OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "golden")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT_DIR = os.path.expanduser(os.environ.get("INKLING_GOLDEN_DIR") or os.path.join(REPO_ROOT, "golden"))
+
+
+def resolve_model_path():
+    if len(sys.argv) > 1 and sys.argv[1].strip():
+        return os.path.expanduser(sys.argv[1].strip())
+    env_model = os.environ.get("INKLING_MODEL", "").strip()
+    if env_model:
+        return os.path.expanduser(env_model)
+
+    candidates = []
+    env_cfg = os.environ.get("INKLING_CONFIG", "").strip()
+    if env_cfg:
+        candidates.append(os.path.expanduser(env_cfg))
+    candidates.append(os.path.join(REPO_ROOT, "inkling.json"))
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        candidates.append(os.path.join(xdg, "inkling-rs", "config.json"))
+    else:
+        candidates.append(os.path.expanduser("~/.config/inkling-rs/config.json"))
+
+    for cfg_path in candidates:
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as cf:
+                data = json.load(cf)
+            mp = (data.get("model_path") or "").strip()
+            if mp:
+                return os.path.expanduser(mp)
+
+    print(
+        "error: model path not configured. Pass as arg 1, set $INKLING_MODEL, "
+        "or configure `model_path` in inkling.json.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 def read_str(f):
@@ -83,7 +119,7 @@ def parse_gguf_tensors(path):
 
 
 def main():
-    model_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_MODEL
+    model_path = resolve_model_path()
     os.makedirs(OUT_DIR, exist_ok=True)
 
     print(f"Scanning GGUF tensors: {model_path}")

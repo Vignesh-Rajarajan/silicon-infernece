@@ -27,6 +27,7 @@ use crate::tokenizer::Tokenizer;
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
+    pub max_ctx: usize,
     pub default_max_tokens: usize,
     pub default_effort: Option<f32>,
     pub default_temp: f32,
@@ -279,7 +280,9 @@ pub fn run_metal_server(
 ) {
     let t0 = Instant::now();
     let model = MetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
-    let mut state = model.new_state().expect("MetalState alloc failed");
+    let mut state = model
+        .new_state_with_max_ctx(srv_cfg.max_ctx)
+        .expect("MetalState alloc failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let tmpl = ChatTemplate::from_gguf(gguf).expect("Failed to load chat template");

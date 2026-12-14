@@ -1,6 +1,7 @@
 //! Op-level bit-exactness check against a full llama.cpp graph dump (`dump_ref.sh -p "The"`):
 //! each op is fed llama.cpp's exact input tensors and its output is compared bit-for-bit.
 //! Usage: INKLING_MODEL=... cargo run --release --example op_oracle -- <dump_step_dir>
+use inkling_rs::config::resolve_model_path;
 use inkling_rs::gguf::GgufFile;
 use inkling_rs::mmap::MmapFile;
 use inkling_rs::quant;
@@ -21,7 +22,10 @@ fn report(name: &str, ours: &[f32], want: &[f32]) {
 fn main() {
     let dir_s = std::env::args().nth(1).expect("dump dir");
     let dir = Path::new(&dir_s);
-    let model = std::env::var("INKLING_MODEL").unwrap();
+    let model = resolve_model_path(None, None).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
     let g = GgufFile::open(&model, false).unwrap();
     let m = MmapFile::open(&model).unwrap();
     let f32w = |n: &str| {

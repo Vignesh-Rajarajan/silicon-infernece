@@ -75,7 +75,7 @@ When our first full forward pass disagreed with `llama.cpp`, guessing which of t
 - **What we ran**:
   ```bash
   llama-eval-callback --device none \
-    -m /Users/vignesh/Desktop/infer-engine/inkling-gguf/Inkling-2-Mini-UD-IQ1_S.gguf \
+    -m /path/to/Inkling-2-Mini-UD-IQ1_S.gguf \
     -p "The capital of France is" > llama_trace.txt
   ```
   *(Note: we passed `--device none` to force CPU-only so Metal optimizations wouldn't hide intermediate nodes, and `-no-cnv` on `llama-completion` because Inkling-2's Jinja chat template uses HF's `{% generation %}` tag which aborts `llama-completion`.)*

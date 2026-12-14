@@ -12,17 +12,18 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${REPO_ROOT}/tools/dump_ref.c"
 BIN="${REPO_ROOT}/tools/dump_ref"
 
-BREW_INC="/opt/homebrew/include"
-BREW_LIB="/opt/homebrew/lib"
+BREW_PREFIX="${BREW_PREFIX:-$(brew --prefix 2>/dev/null || echo /opt/homebrew)}"
+LLAMA_INC="${LLAMA_INC:-${BREW_PREFIX}/include}"
+LLAMA_LIB="${LLAMA_LIB:-${BREW_PREFIX}/lib}"
 
 # Recompile only if binary is missing or source is newer.
 if [[ ! -x "${BIN}" || "${SRC}" -nt "${BIN}" ]]; then
     echo "Compiling ${SRC} -> ${BIN} ..." >&2
     cc -O2 -std=c11 -Wall -Wextra \
-        -I"${BREW_INC}" \
+        -I"${LLAMA_INC}" \
         "${SRC}" \
-        -L"${BREW_LIB}" \
-        -Wl,-rpath,"${BREW_LIB}" \
+        -L"${LLAMA_LIB}" \
+        -Wl,-rpath,"${LLAMA_LIB}" \
         -lllama -lggml -lggml-base -lm \
         -o "${BIN}"
 fi

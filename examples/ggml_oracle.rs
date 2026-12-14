@@ -3,7 +3,8 @@
 //! of the model, and compares them with our integer kernels bit-for-bit.
 //!
 //! Usage: INKLING_MODEL=... cargo run --release --example ggml_oracle [-- <ggml-cpu.so>]
-//! Default library: the newest /opt/homebrew/Cellar/ggml/*/libexec/libggml-cpu-apple_m2_m3.so
+//! Override library via CLI arg 1 or `$GGML_CPU_LIB`; otherwise auto-discovers Homebrew `ggml`.
+use inkling_rs::config::resolve_model_path;
 use inkling_rs::gguf::{GgmlType, GgufFile};
 use inkling_rs::mmap::MmapFile;
 use inkling_rs::quant::{self, int_dot};
@@ -118,19 +119,69 @@ fn activations(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+fn discover_ggml_cpu_lib() -> String {
+    if let Ok(p) = std::env::var("GGML_CPU_LIB") {
+        if !p.trim().is_empty() {
+            return p;
+        }
+    }
+
+    let mut search_roots = Vec::new();
+    if let Ok(out) = std::process::Command::new("brew").args(["--prefix", "ggml"]).output() {
+        if out.status.success() {
+            let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !prefix.is_empty() {
+                search_roots.push(std::path::PathBuf::from(prefix).join("libexec"));
+            }
+        }
+    }
+    for cellar in [
+        std::env::var("HOMEBREW_PREFIX").ok().map(|p| std::path::PathBuf::from(p).join("Cellar/ggml")),
+        Some(std::path::PathBuf::from("/opt/homebrew/Cellar/ggml")),
+        Some(std::path::PathBuf::from("/usr/local/Cellar/ggml")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(rd) = std::fs::read_dir(&cellar) {
+            let mut vers: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path().join("libexec")).collect();
+            vers.sort();
+            vers.reverse();
+            search_roots.extend(vers);
+        }
+    }
+
+    for dir in search_roots {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut libs: Vec<_> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("libggml-cpu") && (n.ends_with(".so") || n.ends_with(".dylib")))
+                        .unwrap_or(false)
+                })
+                .collect();
+            libs.sort();
+            if let Some(found) = libs.pop() {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    panic!(
+        "Could not locate libggml-cpu shared library. Pass it as arg 1 or set $GGML_CPU_LIB."
+    );
+}
+
 fn main() {
-    let lib = std::env::args().nth(1).unwrap_or_else(|| {
-        let mut c: Vec<_> = std::fs::read_dir("/opt/homebrew/Cellar/ggml")
-            .expect("ggml not installed")
-            .filter_map(|e| e.ok())
-            .map(|e| e.path().join("libexec/libggml-cpu-apple_m2_m3.so"))
-            .filter(|p| p.exists())
-            .collect();
-        c.sort();
-        c.pop().expect("libggml-cpu-apple_m2_m3.so").to_string_lossy().into_owned()
-    });
+    let lib = std::env::args().nth(1).unwrap_or_else(discover_ggml_cpu_lib);
     let ggml = Ggml::load(&lib);
-    let model = std::env::var("INKLING_MODEL").expect("INKLING_MODEL");
+    let model = resolve_model_path(None, None).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
     let g = GgufFile::open(&model, false).unwrap();
     let m = MmapFile::open(&model).unwrap();
     println!("oracle: {lib}");

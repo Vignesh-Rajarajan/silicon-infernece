@@ -5,12 +5,11 @@
 //!   INKLING_MODEL=/path/to/Inkling-2-Mini-UD-IQ1_S.gguf \
 //!     cargo test --release --test decode_parity -- --ignored --nocapture
 
-use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use inkling_rs::chat::{ChatMessage, ChatTemplate};
-use inkling_rs::config::Inkling2Config;
+use inkling_rs::config::{resolve_model_path, resolve_ref_dir, Inkling2Config};
 use inkling_rs::engine::Engine;
 use inkling_rs::gguf::GgufFile;
 use inkling_rs::mmap::MmapFile;
@@ -18,11 +17,14 @@ use inkling_rs::model::inkling::{ForwardOpts, Inkling2Model};
 use inkling_rs::sampler::Sampler;
 use inkling_rs::tokenizer::Tokenizer;
 
-const DEFAULT_MODEL_PATH: &str =
-    "/Users/vignesh/Desktop/infer-engine/inkling-gguf/Inkling-2-Mini-UD-IQ1_S.gguf";
+fn model_path() -> PathBuf {
+    resolve_model_path(None, None).unwrap_or_else(|e| {
+        panic!("decode_parity test requires a configured GGUF model.\n{e}");
+    })
+}
 
-fn model_path() -> String {
-    env::var("INKLING_MODEL").unwrap_or_else(|_| DEFAULT_MODEL_PATH.to_string())
+fn ref_dir() -> PathBuf {
+    resolve_ref_dir(None, None).expect("resolve ref_dir")
 }
 
 fn read_greedy_ids(path: &Path) -> Vec<u32> {
@@ -72,7 +74,7 @@ fn test_greedy_32_raw_completion_parity() {
     let mmap = MmapFile::open(&path).expect("mmap");
     let model = Inkling2Model::load(cfg, &gguf, &mmap).expect("model");
 
-    let expected = read_greedy_ids(Path::new("golden/ref/greedy.txt"));
+    let expected = read_greedy_ids(&ref_dir().join("greedy.txt"));
     assert_eq!(expected.len(), 32, "expected 32 reference greedy tokens");
 
     let got = run_greedy_tokens(&model, &tok, "The capital of France is", 32);
@@ -117,14 +119,12 @@ fn test_greedy_32_chat_prompts_parity() {
         assert_eq!(ids[0], tok.token_id(special).unwrap());
     }
 
+    let rdir = ref_dir();
     let cases = [
-        (
-            "What is the capital of France?",
-            "golden/ref/greedy_chat_1.txt",
-        ),
+        ("What is the capital of France?", rdir.join("greedy_chat_1.txt")),
         (
             "Explain what a ring buffer is in one sentence.",
-            "golden/ref/greedy_chat_2.txt",
+            rdir.join("greedy_chat_2.txt"),
         ),
     ];
 
@@ -132,12 +132,12 @@ fn test_greedy_32_chat_prompts_parity() {
         let rendered = tmpl
             .render(&[ChatMessage::user(user_msg)], Some(0.0))
             .expect("render chat prompt");
-        let expected = read_greedy_ids(Path::new(ref_file));
+        let expected = read_greedy_ids(&ref_file);
         let got = run_greedy_tokens(&model, &tok, &rendered, expected.len());
         assert_eq!(
             got, expected,
-            "Chat greedy mismatch for {:?} ({ref_file})!\n  got:      {:?}\n  expected: {:?}",
-            user_msg, got, expected
+            "Chat greedy mismatch for {:?} ({})!\n  got:      {:?}\n  expected: {:?}",
+            user_msg, ref_file.display(), got, expected
         );
     }
 }

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
 use inkling_rs::chat::{ChatMessage, ChatStreamFormatter, ChatTemplate, StopCriteria};
-use inkling_rs::config::Inkling2Config;
+use inkling_rs::config::{env_bool, Inkling2Config, RuntimeConfig};
 use inkling_rs::engine::Engine;
 use inkling_rs::gguf::GgufFile;
 use inkling_rs::mmap::MmapFile;
@@ -15,12 +16,12 @@ use inkling_rs::sampler::Sampler;
 use inkling_rs::tokenizer::Tokenizer;
 
 #[cfg(target_os = "macos")]
-use inkling_rs::metal::{percentiles, MetalModel, MetalTokenStats};
+use inkling_rs::metal::{percentiles, MetalModel, MetalTokenStats, M2_PEAK_BW_GBS};
 #[cfg(target_os = "macos")]
 use inkling_rs::server::{run_metal_server, ServerConfig};
 
-const DEFAULT_MODEL_PATH: &str =
-    "/Users/vignesh/Desktop/infer-engine/inkling-gguf/Inkling-2-Mini-UD-IQ1_S.gguf";
+#[cfg(not(target_os = "macos"))]
+const M2_PEAK_BW_GBS: f64 = 100.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
@@ -28,11 +29,23 @@ enum Backend {
     Metal,
 }
 
+impl Backend {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Ok(Backend::Cpu),
+            "metal" | "gpu" => Ok(Backend::Metal),
+            other => Err(format!("Unknown backend '{other}' (expected 'cpu' or 'metal')")),
+        }
+    }
+}
+
 struct Cli {
-    model_path: String,
+    model_path: PathBuf,
     prompt: String,
     system_prompt: Option<String>,
     backend: Backend,
+    ctx_size: usize,
+    peak_bw_gbs: f64,
     check: bool,
     bench: bool,
     profile: bool,
@@ -59,65 +72,63 @@ struct Cli {
 fn print_usage() {
     eprintln!(
         "Usage: inkling-rs [options] [prompt]\n\
-         \x20 -m, --model <path>        GGUF model path (or $INKLING_MODEL)\n\
+         \n\
+         Configuration precedence: CLI flags > INKLING_* env vars > config file > defaults\n\
+         Config file lookup: --config <path>, $INKLING_CONFIG, ./inkling.json, ~/.config/inkling-rs/config.json\n\
+         \n\
+         Options:\n\
+         \x20 -c, --config <path>       Path to JSON config file (or $INKLING_CONFIG)\n\
+         \x20 -m, --model <path>        GGUF model path (required via flag, $INKLING_MODEL, or config)\n\
          \x20 -p, --prompt <text>       Input prompt (default: \"The capital of France is\")\n\
-         \x20     --backend <cpu|metal> Execution backend (default: cpu; metal for --repl/--serve on macOS)\n\
+         \x20     --backend <cpu|metal> Execution backend ($INKLING_BACKEND; default: cpu, or metal for --repl/--serve)\n\
+         \x20     --ctx-size <N>        Global KV cache context length ($INKLING_CTX_SIZE; default: 4096)\n\
+         \x20     --peak-bw <GB/s>      Peak memory bandwidth for --bench % reporting ($INKLING_PEAK_BW_GBS; default: 100)\n\
          \x20     --check               Side-by-side CPU vs Metal parity check (every visit + 32 greedy tok)\n\
          \x20     --bench               Print per-token latency, GPU time, bytes read, GB/s, and p50/p95\n\
          \x20     --profile             Print per-stage GPU time and bandwidth breakdown for 1 warm decode token\n\
          \x20     --chat                Render prompt with GGUF tokenizer.chat_template\n\
          \x20     --repl                Interactive multi-turn Metal chat with persistent KV cache\n\
          \x20     --serve               Start local OpenAI-compatible HTTP server (/v1/chat/completions)\n\
-         \x20     --host <addr>         HTTP bind address for --serve (default: 127.0.0.1)\n\
-         \x20     --port <N>            HTTP bind port for --serve (default: 8080)\n\
-         \x20     --hide-thinking       Suppress thinking tokens in --chat / --repl output\n\
-         \x20     --raw-tags            Print raw special tags (<|content_thinking|>, etc.) in chat mode\n\
-         \x20     --system <text>       Optional system message (used with --chat / --repl)\n\
-         \x20     --effort <0.0..0.99>  Thinking effort level (used with --chat / --repl / --serve)\n\
+         \x20     --host <addr>         HTTP bind address for --serve ($INKLING_HOST; default: 127.0.0.1)\n\
+         \x20     --port <N>            HTTP bind port for --serve ($INKLING_PORT; default: 8080)\n\
+         \x20     --hide-thinking       Suppress thinking tokens in --chat / --repl ($INKLING_HIDE_THINKING)\n\
+         \x20     --raw-tags            Print raw special tags in chat mode ($INKLING_RAW_TAGS)\n\
+         \x20     --system <text>       Optional system message ($INKLING_SYSTEM; used with --chat / --repl)\n\
+         \x20     --effort <0.0..0.99>  Thinking effort level ($INKLING_EFFORT; used with --chat / --repl / --serve)\n\
          \x20     --greedy              Greedy argmax decoding (lowest ID wins ties)\n\
-         \x20 -n, --max-tokens <N>      Max new tokens (default: 64; 32 --check; 1024 --repl/--serve)\n\
-         \x20     --emu                 Enable GGML Q8_K/Q8_0/f16 CPU emulation (or $INKLING_Q8_EMU=1)\n\
-         \x20     --temp <f>            Sampling temperature (default: 0.7; ignored if --greedy)\n\
-         \x20     --top-k <N>           Top-k cutoff (default: 40; 0 disables)\n\
-         \x20     --top-p <f>           Top-p nucleus cutoff (default: 0.95)\n\
-         \x20     --min-p <f>           Min-p cutoff (default: 0.05)\n\
-         \x20     --rep-penalty <f>     Repetition penalty (default: 1.0)\n\
-         \x20     --seed <u64>          PRNG seed (default: 42)\n\
+         \x20 -n, --max-tokens <N>      Max new tokens ($INKLING_MAX_TOKENS; default: 64, 32 --check, 1024 --repl/--serve)\n\
+         \x20     --emu                 Enable GGML Q8_K/Q8_0/f16 CPU emulation ($INKLING_Q8_EMU=1)\n\
+         \x20     --temp <f>            Sampling temperature ($INKLING_TEMP; default: 0.7; ignored if --greedy)\n\
+         \x20     --top-k <N>           Top-k cutoff ($INKLING_TOP_K; default: 40; 0 disables)\n\
+         \x20     --top-p <f>           Top-p nucleus cutoff ($INKLING_TOP_P; default: 0.95)\n\
+         \x20     --min-p <f>           Min-p cutoff ($INKLING_MIN_P; default: 0.05)\n\
+         \x20     --rep-penalty <f>     Repetition penalty ($INKLING_REP_PENALTY; default: 1.0)\n\
+         \x20     --seed <u64>          PRNG seed ($INKLING_SEED; default: 42)\n\
          \x20     --stop <str>          Extra stop string (repeatable)\n\
          \x20 -h, --help                Show this help"
     );
 }
 
-fn parse_cli() -> Cli {
-    let mut model_path = env::var("INKLING_MODEL").unwrap_or_else(|_| DEFAULT_MODEL_PATH.to_string());
-    let mut prompt: Option<String> = None;
-    let mut system_prompt: Option<String> = None;
-    let mut backend = Backend::Cpu;
-    let mut backend_explicit = false;
-    let mut check = false;
-    let mut bench = false;
-    let mut profile = false;
-    let mut chat = false;
-    let mut repl = false;
-    let mut serve = false;
-    let mut host = "127.0.0.1".to_string();
-    let mut port: u16 = 8080;
-    let mut hide_thinking = false;
-    let mut raw_tags = false;
-    let mut greedy = false;
-    let mut max_tokens: usize = 64;
-    let mut max_tokens_explicit = false;
-    let mut emu = ForwardOpts::from_env().emulate_ggml;
-    let mut reasoning_effort: Option<f32> = None;
-    let mut temp: f32 = 0.7;
-    let mut top_k: usize = 40;
-    let mut top_p: f32 = 0.95;
-    let mut min_p: f32 = 0.05;
-    let mut rep_penalty: f32 = 1.0;
-    let mut seed: u64 = 42;
-    let mut stop_strings: Vec<String> = Vec::new();
+fn env_parsed<T: std::str::FromStr>(key: &str) -> Option<T> {
+    let raw = env::var(key).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<T>() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            eprintln!("Invalid value for ${key}='{trimmed}'");
+            process::exit(1);
+        }
+    }
+}
 
+fn parse_cli() -> Cli {
     let args: Vec<String> = env::args().collect();
+
+    // First pass: capture `-h/--help` and `-c/--config` so config file defaults can load cleanly.
+    let mut config_path: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -125,8 +136,87 @@ fn parse_cli() -> Cli {
                 print_usage();
                 process::exit(0);
             }
+            "-c" | "--config" if i + 1 < args.len() => {
+                config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let file_cfg = RuntimeConfig::load(config_path.as_deref()).unwrap_or_else(|e| {
+        eprintln!("Configuration error: {e}");
+        process::exit(1);
+    });
+
+    let mut cli_model: Option<String> = None;
+    let mut cli_ctx_size: Option<usize> = None;
+    let mut cli_peak_bw: Option<f64> = None;
+    let mut prompt: Option<String> = None;
+    let mut system_prompt: Option<String> = env::var("INKLING_SYSTEM")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| file_cfg.system_prompt.clone());
+    let mut backend_opt: Option<Backend> = env::var("INKLING_BACKEND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| file_cfg.backend.clone())
+        .map(|s| {
+            Backend::parse(&s).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(1);
+            })
+        });
+    let mut check = false;
+    let mut bench = false;
+    let mut profile = false;
+    let mut chat = false;
+    let mut repl = false;
+    let mut serve = false;
+    let mut host = env::var("INKLING_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| file_cfg.host.clone())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let mut port: u16 = env_parsed("INKLING_PORT")
+        .or(file_cfg.port)
+        .unwrap_or(8080);
+    let mut hide_thinking = env_bool("INKLING_HIDE_THINKING")
+        .or(file_cfg.hide_thinking)
+        .unwrap_or(false);
+    let mut raw_tags = env_bool("INKLING_RAW_TAGS")
+        .or(file_cfg.raw_tags)
+        .unwrap_or(false);
+    let mut greedy = false;
+    let mut max_tokens_opt: Option<usize> =
+        env_parsed("INKLING_MAX_TOKENS").or(file_cfg.max_tokens);
+    let mut emu = env_bool("INKLING_Q8_EMU")
+        .or(file_cfg.emu)
+        .unwrap_or_else(|| ForwardOpts::from_env().emulate_ggml);
+    let mut reasoning_effort: Option<f32> =
+        env_parsed("INKLING_EFFORT").or(file_cfg.reasoning_effort);
+    let mut temp: f32 = env_parsed("INKLING_TEMP").or(file_cfg.temp).unwrap_or(0.7);
+    let mut top_k: usize = env_parsed("INKLING_TOP_K").or(file_cfg.top_k).unwrap_or(40);
+    let mut top_p: f32 = env_parsed("INKLING_TOP_P").or(file_cfg.top_p).unwrap_or(0.95);
+    let mut min_p: f32 = env_parsed("INKLING_MIN_P").or(file_cfg.min_p).unwrap_or(0.05);
+    let mut rep_penalty: f32 = env_parsed("INKLING_REP_PENALTY")
+        .or(file_cfg.rep_penalty)
+        .unwrap_or(1.0);
+    let mut seed: u64 = env_parsed("INKLING_SEED").or(file_cfg.seed).unwrap_or(42);
+    let mut stop_strings: Vec<String> = Vec::new();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            "-c" | "--config" if i + 1 < args.len() => {
+                i += 2;
+            }
             "-m" | "--model" if i + 1 < args.len() => {
-                model_path = args[i + 1].clone();
+                cli_model = Some(args[i + 1].clone());
                 i += 2;
             }
             "-p" | "--prompt" if i + 1 < args.len() => {
@@ -134,15 +224,24 @@ fn parse_cli() -> Cli {
                 i += 2;
             }
             "--backend" if i + 1 < args.len() => {
-                backend = match args[i + 1].to_ascii_lowercase().as_str() {
-                    "cpu" => Backend::Cpu,
-                    "metal" | "gpu" => Backend::Metal,
-                    other => {
-                        eprintln!("Unknown backend '{other}' (expected 'cpu' or 'metal')");
-                        process::exit(1);
-                    }
-                };
-                backend_explicit = true;
+                backend_opt = Some(Backend::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                }));
+                i += 2;
+            }
+            "--ctx-size" if i + 1 < args.len() => {
+                cli_ctx_size = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid integer for --ctx-size: {}", args[i + 1]);
+                    process::exit(1);
+                }));
+                i += 2;
+            }
+            "--peak-bw" if i + 1 < args.len() => {
+                cli_peak_bw = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid float for --peak-bw: {}", args[i + 1]);
+                    process::exit(1);
+                }));
                 i += 2;
             }
             "--check" => {
@@ -180,7 +279,10 @@ fn parse_cli() -> Cli {
                 i += 2;
             }
             "--port" if i + 1 < args.len() => {
-                port = args[i + 1].parse().expect("--port must be a u16");
+                port = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid u16 for --port: {}", args[i + 1]);
+                    process::exit(1);
+                });
                 i += 2;
             }
             "--hide-thinking" => {
@@ -196,11 +298,11 @@ fn parse_cli() -> Cli {
                 i += 1;
             }
             "-n" | "--max-tokens" if i + 1 < args.len() => {
-                max_tokens = args[i + 1].parse().unwrap_or_else(|_| {
+                let parsed = args[i + 1].parse().unwrap_or_else(|_| {
                     eprintln!("Invalid integer for {}: {}", args[i], args[i + 1]);
                     process::exit(1);
                 });
-                max_tokens_explicit = true;
+                max_tokens_opt = Some(parsed);
                 i += 2;
             }
             "--emu" => {
@@ -208,31 +310,52 @@ fn parse_cli() -> Cli {
                 i += 1;
             }
             "--effort" if i + 1 < args.len() => {
-                reasoning_effort = Some(args[i + 1].parse().expect("--effort must be a float"));
+                reasoning_effort = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid float for --effort: {}", args[i + 1]);
+                    process::exit(1);
+                }));
                 i += 2;
             }
             "--temp" if i + 1 < args.len() => {
-                temp = args[i + 1].parse().expect("--temp must be a float");
+                temp = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid float for --temp: {}", args[i + 1]);
+                    process::exit(1);
+                });
                 i += 2;
             }
             "--top-k" if i + 1 < args.len() => {
-                top_k = args[i + 1].parse().expect("--top-k must be an integer");
+                top_k = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid integer for --top-k: {}", args[i + 1]);
+                    process::exit(1);
+                });
                 i += 2;
             }
             "--top-p" if i + 1 < args.len() => {
-                top_p = args[i + 1].parse().expect("--top-p must be a float");
+                top_p = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid float for --top-p: {}", args[i + 1]);
+                    process::exit(1);
+                });
                 i += 2;
             }
             "--min-p" if i + 1 < args.len() => {
-                min_p = args[i + 1].parse().expect("--min-p must be a float");
+                min_p = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid float for --min-p: {}", args[i + 1]);
+                    process::exit(1);
+                });
                 i += 2;
             }
             "--rep-penalty" if i + 1 < args.len() => {
-                rep_penalty = args[i + 1].parse().expect("--rep-penalty must be a float");
+                rep_penalty = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid float for --rep-penalty: {}", args[i + 1]);
+                    process::exit(1);
+                });
                 i += 2;
             }
             "--seed" if i + 1 < args.len() => {
-                seed = args[i + 1].parse().expect("--seed must be a u64");
+                seed = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid u64 for --seed: {}", args[i + 1]);
+                    process::exit(1);
+                });
                 i += 2;
             }
             "--stop" if i + 1 < args.len() => {
@@ -251,24 +374,58 @@ fn parse_cli() -> Cli {
         }
     }
 
-    if repl || serve {
-        #[cfg(target_os = "macos")]
-        if !backend_explicit {
-            backend = Backend::Metal;
+    let model_path = file_cfg
+        .resolve_model_path(cli_model.as_deref())
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(1);
+        });
+
+    let ctx_size = file_cfg.resolve_ctx_size(cli_ctx_size).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(1);
+    });
+
+    let peak_bw_gbs = cli_peak_bw
+        .or_else(|| env_parsed("INKLING_PEAK_BW_GBS"))
+        .or(file_cfg.peak_bw_gbs)
+        .unwrap_or(M2_PEAK_BW_GBS);
+
+    let backend = match backend_opt {
+        Some(b) => b,
+        None => {
+            if repl || serve {
+                #[cfg(target_os = "macos")]
+                {
+                    Backend::Metal
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Backend::Cpu
+                }
+            } else {
+                Backend::Cpu
+            }
         }
-        if !max_tokens_explicit {
-            max_tokens = 1024;
+    };
+
+    let max_tokens = max_tokens_opt.unwrap_or_else(|| {
+        if repl || serve {
+            1024
+        } else if check {
+            32
+        } else {
+            64
         }
-    }
-    if check && !max_tokens_explicit {
-        max_tokens = 32;
-    }
+    });
 
     Cli {
         model_path,
         prompt: prompt.unwrap_or_else(|| "The capital of France is".to_string()),
         system_prompt,
         backend,
+        ctx_size,
+        peak_bw_gbs,
         check,
         bench,
         profile,
@@ -391,8 +548,10 @@ fn run_metal_check(
         cli.max_tokens
     );
 
-    let mut cpu_state = ModelState::new(cfg);
-    let mut gpu_state = gpu_model.new_state().expect("MetalState alloc failed");
+    let mut cpu_state = ModelState::with_max_ctx(cfg, cli.ctx_size.min(cfg.context_length));
+    let mut gpu_state = gpu_model
+        .new_state_with_max_ctx(cli.ctx_size)
+        .expect("MetalState alloc failed");
     let cpu_opts = ForwardOpts {
         emulate_ggml: false,
     };
@@ -485,7 +644,9 @@ fn run_metal_check(
     }
 
     // 3. Step 3 Batched/Chunked Prefill parity check (logits + 1st decode step against CPU f32)
-    let mut chunk_state = gpu_model.new_state().expect("MetalState alloc failed");
+    let mut chunk_state = gpu_model
+        .new_state_with_max_ctx(cli.ctx_size)
+        .expect("MetalState alloc failed");
     let (chunk_logits, chunk_st) = gpu_model.prefill(&prompt_ids, &mut chunk_state);
     let chunk_logits_cos = cosine_sim(&last_cpu_logits, &chunk_logits);
     let chunk_next = argmax_id(&chunk_logits);
@@ -534,7 +695,9 @@ fn run_metal(
 ) {
     let t0 = Instant::now();
     let model = MetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
-    let mut state = model.new_state().expect("MetalState alloc failed");
+    let mut state = model
+        .new_state_with_max_ctx(cli.ctx_size)
+        .expect("MetalState alloc failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut sampler = build_sampler(cli);
@@ -573,7 +736,12 @@ fn run_metal(
     if cli.bench {
         eprintln!(
             "\n{:>4} | {:>9} | {:>9} | {:>10} | {:>9} | {:>10}",
-            "tok", "wall_ms", "gpu_ms", "read_MB", "gpu_GB/s", "%_100GB/s"
+            "tok",
+            "wall_ms",
+            "gpu_ms",
+            "read_MB",
+            "gpu_GB/s",
+            format!("%_{:.0}GB/s", cli.peak_bw_gbs)
         );
     }
 
@@ -612,7 +780,7 @@ fn run_metal(
                     st.gpu_ms,
                     st.bytes_read as f64 / 1e6,
                     st.gpu_gb_s(),
-                    st.pct_peak(),
+                    st.pct_peak_of(cli.peak_bw_gbs),
                 );
             }
             token_stats.push(st);
@@ -673,9 +841,14 @@ fn run_metal(
         let (w50, w95) = percentiles(&walls);
         let (g50, g95) = percentiles(&gpus);
         let (bw50, bw95) = percentiles(&bws);
+        let pct50 = if cli.peak_bw_gbs > 0.0 {
+            (bw50 / cli.peak_bw_gbs) * 100.0
+        } else {
+            0.0
+        };
         eprintln!(
-            "[metal]   wall p50={:.2} ms p95={:.2} ms | gpu p50={:.2} ms p95={:.2} ms | bw p50={:.2} GB/s ({:.1}% peak) p95={:.2} GB/s",
-            w50, w95, g50, g95, bw50, bw50, bw95
+            "[metal]   wall p50={:.2} ms p95={:.2} ms | gpu p50={:.2} ms p95={:.2} ms | bw p50={:.2} GB/s ({:.1}% of {:.0} GB/s peak) p95={:.2} GB/s",
+            w50, w95, g50, g95, bw50, pct50, cli.peak_bw_gbs, bw95
         );
     }
 
@@ -743,7 +916,9 @@ fn run_metal_repl(
 ) {
     let t0 = Instant::now();
     let model = MetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
-    let mut state = model.new_state().expect("MetalState alloc failed");
+    let mut state = model
+        .new_state_with_max_ctx(cli.ctx_size)
+        .expect("MetalState alloc failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let tmpl = ChatTemplate::from_gguf(gguf).unwrap_or_else(|e| {
@@ -946,7 +1121,7 @@ fn main() {
 
     let t0 = Instant::now();
     let gguf = GgufFile::open(&cli.model_path, true).unwrap_or_else(|e| {
-        eprintln!("Failed to open GGUF '{}': {e}", cli.model_path);
+        eprintln!("Failed to open GGUF '{}': {e}", cli.model_path.display());
         process::exit(1);
     });
     let cfg = Inkling2Config::from_gguf(&gguf).expect("Config parse failed");
@@ -961,6 +1136,7 @@ fn main() {
                     let srv_cfg = ServerConfig {
                         host: cli.host.clone(),
                         port: cli.port,
+                        max_ctx: cli.ctx_size,
                         default_max_tokens: cli.max_tokens,
                         default_effort: cli.reasoning_effort,
                         default_temp: if cli.greedy { 0.0 } else { cli.temp },
@@ -1017,7 +1193,7 @@ fn main() {
         rayon::current_num_threads()
     );
 
-    let mut engine = Engine::new(&model, &tok, opts);
+    let mut engine = Engine::with_max_ctx(&model, &tok, opts, cli.ctx_size.min(cfg.context_length));
     if !cli.chat {
         print!("{}", cli.prompt);
         let _ = io::stdout().flush();

@@ -1,7 +1,13 @@
+use inkling_rs::config::resolve_model_path;
 use inkling_rs::gguf;
 use std::collections::BTreeMap;
+
 fn main() {
-    let p = std::env::args().nth(1).unwrap_or("/Users/vignesh/Desktop/infer-engine/inkling-gguf/Inkling-2-Mini-UD-IQ1_S.gguf".into());
+    let cli_model = std::env::args().nth(1);
+    let p = resolve_model_path(cli_model.as_deref(), None).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
     let g = gguf::GgufFile::open(&p, false).unwrap();
     let mut by: BTreeMap<(&str, String), (usize, u64)> = BTreeMap::new();
     for t in g.tensors.iter() {

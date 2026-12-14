@@ -1,0 +1,19 @@
+{
+  "model_path": "~/models/Inkling-2-Mini-UD-IQ1_S.gguf",
+  "backend": "metal",
+  "ctx_size": 4096,
+  "host": "127.0.0.1",
+  "port": 8080,
+  "max_tokens": 1024,
+  "reasoning_effort": 0.5,
+  "temp": 0.7,
+  "top_k": 40,
+  "top_p": 0.95,
+  "min_p": 0.05,
+  "rep_penalty": 1.0,
+  "seed": 42,
+  "hide_thinking": false,
+  "raw_tags": false,
+  "ref_dir": "golden/ref",
+  "peak_bw_gbs": 100.0
+}

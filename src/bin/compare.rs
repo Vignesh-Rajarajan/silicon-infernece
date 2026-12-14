@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use inkling_rs::config::Inkling2Config;
+use inkling_rs::config::{Inkling2Config, RuntimeConfig, DEFAULT_REF_DIR};
 use inkling_rs::gguf::GgufFile;
 use inkling_rs::mmap::MmapFile;
 use inkling_rs::model::inkling::{ForwardOpts, Inkling2Model};
@@ -31,7 +31,6 @@ use inkling_rs::model::kv_cache::ModelState;
 use inkling_rs::tokenizer::Tokenizer;
 
 const DEFAULT_PROMPT: &str = "The capital of France is";
-const DEFAULT_REF_DIR: &str = "golden/ref";
 
 /// Maps our execution-order `visit_idx` (0..48) to `llama.cpp`'s graph layer index (`il`).
 ///
@@ -409,9 +408,10 @@ fn run_comparison(
 }
 
 fn main() {
-    let mut model_path = env::var("INKLING_MODEL").ok();
+    let mut config_path: Option<PathBuf> = None;
+    let mut cli_model: Option<String> = None;
     let mut prompt = env::var("INKLING_PROMPT").unwrap_or_else(|_| DEFAULT_PROMPT.to_string());
-    let mut ref_dir = PathBuf::from(DEFAULT_REF_DIR);
+    let mut cli_ref_dir: Option<String> = None;
     let mut emu_mode = String::from("both");
     let mut max_steps: Option<usize> = None;
 
@@ -419,8 +419,12 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "-c" | "--config" if i + 1 < args.len() => {
+                config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "-m" | "--model" if i + 1 < args.len() => {
-                model_path = Some(args[i + 1].clone());
+                cli_model = Some(args[i + 1].clone());
                 i += 2;
             }
             "-p" | "--prompt" if i + 1 < args.len() => {
@@ -428,7 +432,7 @@ fn main() {
                 i += 2;
             }
             "-r" | "--ref-dir" if i + 1 < args.len() => {
-                ref_dir = PathBuf::from(&args[i + 1]);
+                cli_ref_dir = Some(args[i + 1].clone());
                 i += 2;
             }
             "--emu" if i + 1 < args.len() => {
@@ -442,9 +446,10 @@ fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "Usage: compare [options]\n\
-                     \x20 -m, --model <path>     GGUF model path (or $INKLING_MODEL)\n\
+                     \x20 -c, --config <path>    JSON config file (or $INKLING_CONFIG)\n\
+                     \x20 -m, --model <path>     GGUF model path (or $INKLING_MODEL / config)\n\
                      \x20 -p, --prompt <text>    Prompt (or $INKLING_PROMPT; default: \"{DEFAULT_PROMPT}\")\n\
-                     \x20 -r, --ref-dir <dir>    Reference dump dir (default: {DEFAULT_REF_DIR})\n\
+                     \x20 -r, --ref-dir <dir>    Reference dump dir (or $INKLING_REF_DIR; default: {DEFAULT_REF_DIR})\n\
                      \x20     --emu <both|on|off> Run with GGML emulation on, off, or both (default: both)\n\
                      \x20     --max-steps <N>     Limit to first N prompt tokens"
                 );
@@ -457,10 +462,17 @@ fn main() {
         }
     }
 
-    let Some(model_path) = model_path else {
-        eprintln!("error: model path required (-m/--model or $INKLING_MODEL)");
+    let rt_cfg = RuntimeConfig::load(config_path.as_deref()).unwrap_or_else(|e| {
+        eprintln!("Configuration error: {e}");
         process::exit(1);
-    };
+    });
+    let model_path = rt_cfg
+        .resolve_model_path(cli_model.as_deref())
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(1);
+        });
+    let ref_dir = rt_cfg.resolve_ref_dir(cli_ref_dir.as_deref());
 
     let t0 = Instant::now();
     let gguf = GgufFile::open(&model_path, true).expect("Failed to open GGUF");
