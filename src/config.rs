@@ -183,15 +183,36 @@ fn missing_key(key: &str) -> io::Error {
 /// Default reference dump directory used by `compare`, `dump_ref`, and parity tests.
 pub const DEFAULT_REF_DIR: &str = "golden/ref";
 
+/// Primary environment variable prefix (`SILICON_INFER_*`).
+pub const ENV_PREFIX: &str = "SILICON_INFER_";
+/// Legacy environment variable prefix (`INKLING_*`), accepted as a fallback.
+pub const LEGACY_ENV_PREFIX: &str = "INKLING_";
+
+/// Looks up `SILICON_INFER_<suffix>` first, falling back to legacy `INKLING_<suffix>`.
+/// Empty/whitespace-only values are treated as unset.
+pub fn env_var(suffix: &str) -> Option<String> {
+    for prefix in [ENV_PREFIX, LEGACY_ENV_PREFIX] {
+        let key = format!("{prefix}{suffix}");
+        if let Ok(val) = env::var(&key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Optional JSON configuration file loaded by the CLI, server, tools, and tests.
 ///
 /// Discovery order (first match wins):
 /// 1. Explicit `--config <path>` CLI flag (error if missing/invalid)
-/// 2. `$INKLING_CONFIG` environment variable (error if missing/invalid)
-/// 3. `./inkling.json`
-/// 4. `$XDG_CONFIG_HOME/inkling-rs/config.json` (or `$HOME/.config/inkling-rs/config.json`)
+/// 2. `$SILICON_INFER_CONFIG` (or legacy `$INKLING_CONFIG`) (error if missing/invalid)
+/// 3. `./silicon-infer.json` (fallback: `./inkling.json`)
+/// 4. `$XDG_CONFIG_HOME/silicon-infer/config.json` or `$HOME/.config/silicon-infer/config.json`
+///    (fallback: `.../inkling-rs/config.json`)
 ///
-/// Runtime precedence is always: **CLI flags > `INKLING_*` env vars > config file > defaults**.
+/// Runtime precedence is always: **CLI flags > `SILICON_INFER_*` (or `INKLING_*`) env vars > config file > defaults**.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct RuntimeConfig {
@@ -230,46 +251,50 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Returns the default user-level config file path (`$XDG_CONFIG_HOME/inkling-rs/config.json`
-/// or `$HOME/.config/inkling-rs/config.json`).
-pub fn user_config_path() -> Option<PathBuf> {
+fn user_config_path_for(dir_name: &str) -> Option<PathBuf> {
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("inkling-rs").join("config.json"));
+            return Some(PathBuf::from(xdg).join(dir_name).join("config.json"));
         }
     }
     env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
-        .map(|home| PathBuf::from(home).join(".config").join("inkling-rs").join("config.json"))
+        .map(|home| PathBuf::from(home).join(".config").join(dir_name).join("config.json"))
+}
+
+/// Returns the default user-level config file path (`$XDG_CONFIG_HOME/silicon-infer/config.json`
+/// or `$HOME/.config/silicon-infer/config.json`).
+pub fn user_config_path() -> Option<PathBuf> {
+    user_config_path_for("silicon-infer")
 }
 
 impl RuntimeConfig {
-    /// Loads `RuntimeConfig` from an explicit path, `$INKLING_CONFIG`, `./inkling.json`, or
-    /// the XDG/user config directory. Missing default locations silently return `Default::default()`,
-    /// while an explicitly requested config path returns an error if unreadable or invalid JSON.
+    /// Loads `RuntimeConfig` from an explicit path, `$SILICON_INFER_CONFIG` (`$INKLING_CONFIG`),
+    /// `./silicon-infer.json` (`./inkling.json`), or the XDG/user config directory. Missing default
+    /// locations silently return `Default::default()`, while an explicitly requested config path
+    /// returns an error if unreadable or invalid JSON.
     pub fn load(explicit_path: Option<&Path>) -> io::Result<Self> {
         let explicit = explicit_path
             .map(|p| expand_tilde(&p.to_string_lossy()))
-            .or_else(|| {
-                env::var("INKLING_CONFIG")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| expand_tilde(&s))
-            });
+            .or_else(|| env_var("CONFIG").map(|s| expand_tilde(&s)));
 
         if let Some(path) = explicit {
             return Self::from_file(&path);
         }
 
-        let local = PathBuf::from("inkling.json");
-        if local.is_file() {
-            return Self::from_file(&local);
+        for local in ["silicon-infer.json", "inkling.json"] {
+            let p = PathBuf::from(local);
+            if p.is_file() {
+                return Self::from_file(&p);
+            }
         }
 
-        if let Some(user_cfg) = user_config_path() {
-            if user_cfg.is_file() {
-                return Self::from_file(&user_cfg);
+        for dir_name in ["silicon-infer", "inkling-rs"] {
+            if let Some(user_cfg) = user_config_path_for(dir_name) {
+                if user_cfg.is_file() {
+                    return Self::from_file(&user_cfg);
+                }
             }
         }
 
@@ -291,18 +316,14 @@ impl RuntimeConfig {
         })
     }
 
-    /// Resolves the GGUF model path using precedence: CLI arg > `$INKLING_MODEL` > config file.
+    /// Resolves the GGUF model path using precedence:
+    /// CLI arg > `$SILICON_INFER_MODEL` (or `$INKLING_MODEL`) > config file.
     pub fn resolve_model_path(&self, cli_model: Option<&str>) -> io::Result<PathBuf> {
         let raw = cli_model
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| {
-                env::var("INKLING_MODEL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
+            .or_else(|| env_var("MODEL"))
             .or_else(|| {
                 self.model_path
                     .as_deref()
@@ -317,27 +338,25 @@ impl RuntimeConfig {
                 io::ErrorKind::NotFound,
                 "Model path not configured. Provide one via:\n  \
                  1. CLI flag:   -m / --model /path/to/model.gguf\n  \
-                 2. Env var:    export INKLING_MODEL=/path/to/model.gguf\n  \
-                 3. Config:     \"model_path\" in ./inkling.json or ~/.config/inkling-rs/config.json (see inkling.example.json)",
+                 2. Env var:    export SILICON_INFER_MODEL=/path/to/model.gguf\n  \
+                 3. Config:     \"model_path\" in ./silicon-infer.json or ~/.config/silicon-infer/config.json (see silicon-infer.example.json)",
             )),
         }
     }
 
-    /// Resolves context window size (CLI > `$INKLING_CTX_SIZE` > config file > `DEFAULT_MAX_CTX`).
+    /// Resolves context window size (CLI > `$SILICON_INFER_CTX_SIZE` > config file > `DEFAULT_MAX_CTX`).
     pub fn resolve_ctx_size(&self, cli_ctx: Option<usize>) -> io::Result<usize> {
         if let Some(v) = cli_ctx {
             return validate_ctx_size(v);
         }
-        if let Ok(raw) = env::var("INKLING_CTX_SIZE") {
-            if !raw.trim().is_empty() {
-                let v = raw.trim().parse::<usize>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("Invalid INKLING_CTX_SIZE='{raw}' (expected positive integer)"),
-                    )
-                })?;
-                return validate_ctx_size(v);
-            }
+        if let Some(raw) = env_var("CTX_SIZE") {
+            let v = raw.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Invalid CTX_SIZE='{raw}' (expected positive integer)"),
+                )
+            })?;
+            return validate_ctx_size(v);
         }
         if let Some(v) = self.ctx_size {
             return validate_ctx_size(v);
@@ -345,18 +364,13 @@ impl RuntimeConfig {
         Ok(DEFAULT_MAX_CTX)
     }
 
-    /// Resolves the reference dump directory (CLI > `$INKLING_REF_DIR` > config file > `golden/ref`).
+    /// Resolves the reference dump directory (CLI > `$SILICON_INFER_REF_DIR` > config file > `golden/ref`).
     pub fn resolve_ref_dir(&self, cli_ref_dir: Option<&str>) -> PathBuf {
         let raw = cli_ref_dir
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| {
-                env::var("INKLING_REF_DIR")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
+            .or_else(|| env_var("REF_DIR"))
             .or_else(|| {
                 self.ref_dir
                     .as_deref()
@@ -380,7 +394,7 @@ fn validate_ctx_size(v: usize) -> io::Result<usize> {
 }
 
 /// Convenience helper for binaries, examples, and tests to resolve the GGUF model path
-/// via CLI > `$INKLING_MODEL` > config file (`inkling.json` / `~/.config/inkling-rs/config.json`).
+/// via CLI > `$SILICON_INFER_MODEL` (`$INKLING_MODEL`) > config file.
 pub fn resolve_model_path(
     cli_model: Option<&str>,
     explicit_config: Option<&Path>,
@@ -398,22 +412,13 @@ pub fn resolve_ref_dir(
     Ok(cfg.resolve_ref_dir(cli_ref_dir))
 }
 
-/// Helper to read an optional boolean environment variable (`1`/`true`/`yes` vs `0`/`false`/`no`).
-pub fn env_bool(key: &str) -> Option<bool> {
-    let raw = env::var(key).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed == "1"
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("yes")
-    {
+/// Helper to read an optional boolean environment variable (`SILICON_INFER_<suffix>` or legacy
+/// `INKLING_<suffix>`) accepting `1`/`true`/`yes` vs `0`/`false`/`no`.
+pub fn env_bool(suffix: &str) -> Option<bool> {
+    let raw = env_var(suffix)?;
+    if raw == "1" || raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("yes") {
         Some(true)
-    } else if trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("no")
-    {
+    } else if raw == "0" || raw.eq_ignore_ascii_case("false") || raw.eq_ignore_ascii_case("no") {
         Some(false)
     } else {
         None

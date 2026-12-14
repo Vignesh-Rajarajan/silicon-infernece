@@ -5,20 +5,20 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
-use inkling_rs::chat::{ChatMessage, ChatStreamFormatter, ChatTemplate, StopCriteria};
-use inkling_rs::config::{env_bool, Inkling2Config, RuntimeConfig};
-use inkling_rs::engine::Engine;
-use inkling_rs::gguf::GgufFile;
-use inkling_rs::mmap::MmapFile;
-use inkling_rs::model::inkling::{ForwardOpts, Inkling2Model};
-use inkling_rs::model::kv_cache::ModelState;
-use inkling_rs::sampler::Sampler;
-use inkling_rs::tokenizer::Tokenizer;
+use silicon_infer::chat::{ChatMessage, ChatStreamFormatter, ChatTemplate, StopCriteria};
+use silicon_infer::config::{env_bool, env_var, Inkling2Config, RuntimeConfig};
+use silicon_infer::engine::Engine;
+use silicon_infer::gguf::GgufFile;
+use silicon_infer::mmap::MmapFile;
+use silicon_infer::model::inkling::{ForwardOpts, Inkling2Model};
+use silicon_infer::model::kv_cache::ModelState;
+use silicon_infer::sampler::Sampler;
+use silicon_infer::tokenizer::Tokenizer;
 
 #[cfg(target_os = "macos")]
-use inkling_rs::metal::{percentiles, MetalModel, MetalTokenStats, M2_PEAK_BW_GBS};
+use silicon_infer::metal::{percentiles, MetalModel, MetalTokenStats, M2_PEAK_BW_GBS};
 #[cfg(target_os = "macos")]
-use inkling_rs::server::{run_metal_server, ServerConfig};
+use silicon_infer::server::{run_metal_server, ServerConfig};
 
 #[cfg(not(target_os = "macos"))]
 const M2_PEAK_BW_GBS: f64 = 100.0;
@@ -71,54 +71,50 @@ struct Cli {
 
 fn print_usage() {
     eprintln!(
-        "Usage: inkling-rs [options] [prompt]\n\
+        "Usage: silicon-infer [options] [prompt]\n\
          \n\
-         Configuration precedence: CLI flags > INKLING_* env vars > config file > defaults\n\
-         Config file lookup: --config <path>, $INKLING_CONFIG, ./inkling.json, ~/.config/inkling-rs/config.json\n\
+         Configuration precedence: CLI flags > SILICON_INFER_* (or legacy INKLING_*) env vars > config file > defaults\n\
+         Config file lookup: --config <path>, $SILICON_INFER_CONFIG, ./silicon-infer.json, ~/.config/silicon-infer/config.json\n\
          \n\
          Options:\n\
-         \x20 -c, --config <path>       Path to JSON config file (or $INKLING_CONFIG)\n\
-         \x20 -m, --model <path>        GGUF model path (required via flag, $INKLING_MODEL, or config)\n\
+         \x20 -c, --config <path>       Path to JSON config file (or $SILICON_INFER_CONFIG)\n\
+         \x20 -m, --model <path>        GGUF model path (required via flag, $SILICON_INFER_MODEL, or config)\n\
          \x20 -p, --prompt <text>       Input prompt (default: \"The capital of France is\")\n\
-         \x20     --backend <cpu|metal> Execution backend ($INKLING_BACKEND; default: cpu, or metal for --repl/--serve)\n\
-         \x20     --ctx-size <N>        Global KV cache context length ($INKLING_CTX_SIZE; default: 4096)\n\
-         \x20     --peak-bw <GB/s>      Peak memory bandwidth for --bench % reporting ($INKLING_PEAK_BW_GBS; default: 100)\n\
+         \x20     --backend <cpu|metal> Execution backend ($SILICON_INFER_BACKEND; default: cpu, or metal for --repl/--serve)\n\
+         \x20     --ctx-size <N>        Global KV cache context length ($SILICON_INFER_CTX_SIZE; default: 4096)\n\
+         \x20     --peak-bw <GB/s>      Peak memory bandwidth for --bench % reporting ($SILICON_INFER_PEAK_BW_GBS; default: 100)\n\
          \x20     --check               Side-by-side CPU vs Metal parity check (every visit + 32 greedy tok)\n\
          \x20     --bench               Print per-token latency, GPU time, bytes read, GB/s, and p50/p95\n\
          \x20     --profile             Print per-stage GPU time and bandwidth breakdown for 1 warm decode token\n\
          \x20     --chat                Render prompt with GGUF tokenizer.chat_template\n\
          \x20     --repl                Interactive multi-turn Metal chat with persistent KV cache\n\
          \x20     --serve               Start local OpenAI-compatible HTTP server (/v1/chat/completions)\n\
-         \x20     --host <addr>         HTTP bind address for --serve ($INKLING_HOST; default: 127.0.0.1)\n\
-         \x20     --port <N>            HTTP bind port for --serve ($INKLING_PORT; default: 8080)\n\
-         \x20     --hide-thinking       Suppress thinking tokens in --chat / --repl ($INKLING_HIDE_THINKING)\n\
-         \x20     --raw-tags            Print raw special tags in chat mode ($INKLING_RAW_TAGS)\n\
-         \x20     --system <text>       Optional system message ($INKLING_SYSTEM; used with --chat / --repl)\n\
-         \x20     --effort <0.0..0.99>  Thinking effort level ($INKLING_EFFORT; used with --chat / --repl / --serve)\n\
+         \x20     --host <addr>         HTTP bind address for --serve ($SILICON_INFER_HOST; default: 127.0.0.1)\n\
+         \x20     --port <N>            HTTP bind port for --serve ($SILICON_INFER_PORT; default: 8080)\n\
+         \x20     --hide-thinking       Suppress thinking tokens in --chat / --repl ($SILICON_INFER_HIDE_THINKING)\n\
+         \x20     --raw-tags            Print raw special tags in chat mode ($SILICON_INFER_RAW_TAGS)\n\
+         \x20     --system <text>       Optional system message ($SILICON_INFER_SYSTEM; used with --chat / --repl)\n\
+         \x20     --effort <0.0..0.99>  Thinking effort level ($SILICON_INFER_EFFORT; used with --chat / --repl / --serve)\n\
          \x20     --greedy              Greedy argmax decoding (lowest ID wins ties)\n\
-         \x20 -n, --max-tokens <N>      Max new tokens ($INKLING_MAX_TOKENS; default: 64, 32 --check, 1024 --repl/--serve)\n\
-         \x20     --emu                 Enable GGML Q8_K/Q8_0/f16 CPU emulation ($INKLING_Q8_EMU=1)\n\
-         \x20     --temp <f>            Sampling temperature ($INKLING_TEMP; default: 0.7; ignored if --greedy)\n\
-         \x20     --top-k <N>           Top-k cutoff ($INKLING_TOP_K; default: 40; 0 disables)\n\
-         \x20     --top-p <f>           Top-p nucleus cutoff ($INKLING_TOP_P; default: 0.95)\n\
-         \x20     --min-p <f>           Min-p cutoff ($INKLING_MIN_P; default: 0.05)\n\
-         \x20     --rep-penalty <f>     Repetition penalty ($INKLING_REP_PENALTY; default: 1.0)\n\
-         \x20     --seed <u64>          PRNG seed ($INKLING_SEED; default: 42)\n\
+         \x20 -n, --max-tokens <N>      Max new tokens ($SILICON_INFER_MAX_TOKENS; default: 64, 32 --check, 1024 --repl/--serve)\n\
+         \x20     --emu                 Enable GGML Q8_K/Q8_0/f16 CPU emulation ($SILICON_INFER_Q8_EMU=1)\n\
+         \x20     --temp <f>            Sampling temperature ($SILICON_INFER_TEMP; default: 0.7; ignored if --greedy)\n\
+         \x20     --top-k <N>           Top-k cutoff ($SILICON_INFER_TOP_K; default: 40; 0 disables)\n\
+         \x20     --top-p <f>           Top-p nucleus cutoff ($SILICON_INFER_TOP_P; default: 0.95)\n\
+         \x20     --min-p <f>           Min-p cutoff ($SILICON_INFER_MIN_P; default: 0.05)\n\
+         \x20     --rep-penalty <f>     Repetition penalty ($SILICON_INFER_REP_PENALTY; default: 1.0)\n\
+         \x20     --seed <u64>          PRNG seed ($SILICON_INFER_SEED; default: 42)\n\
          \x20     --stop <str>          Extra stop string (repeatable)\n\
          \x20 -h, --help                Show this help"
     );
 }
 
-fn env_parsed<T: std::str::FromStr>(key: &str) -> Option<T> {
-    let raw = env::var(key).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    match trimmed.parse::<T>() {
+fn env_parsed<T: std::str::FromStr>(suffix: &str) -> Option<T> {
+    let raw = env_var(suffix)?;
+    match raw.parse::<T>() {
         Ok(v) => Some(v),
         Err(_) => {
-            eprintln!("Invalid value for ${key}='{trimmed}'");
+            eprintln!("Invalid value for $SILICON_INFER_{suffix}='{raw}'");
             process::exit(1);
         }
     }
@@ -153,13 +149,9 @@ fn parse_cli() -> Cli {
     let mut cli_ctx_size: Option<usize> = None;
     let mut cli_peak_bw: Option<f64> = None;
     let mut prompt: Option<String> = None;
-    let mut system_prompt: Option<String> = env::var("INKLING_SYSTEM")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| file_cfg.system_prompt.clone());
-    let mut backend_opt: Option<Backend> = env::var("INKLING_BACKEND")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let mut system_prompt: Option<String> =
+        env_var("SYSTEM").or_else(|| file_cfg.system_prompt.clone());
+    let mut backend_opt: Option<Backend> = env_var("BACKEND")
         .or_else(|| file_cfg.backend.clone())
         .map(|s| {
             Backend::parse(&s).unwrap_or_else(|e| {
@@ -173,36 +165,28 @@ fn parse_cli() -> Cli {
     let mut chat = false;
     let mut repl = false;
     let mut serve = false;
-    let mut host = env::var("INKLING_HOST")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let mut host = env_var("HOST")
         .or_else(|| file_cfg.host.clone())
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    let mut port: u16 = env_parsed("INKLING_PORT")
-        .or(file_cfg.port)
-        .unwrap_or(8080);
-    let mut hide_thinking = env_bool("INKLING_HIDE_THINKING")
+    let mut port: u16 = env_parsed("PORT").or(file_cfg.port).unwrap_or(8080);
+    let mut hide_thinking = env_bool("HIDE_THINKING")
         .or(file_cfg.hide_thinking)
         .unwrap_or(false);
-    let mut raw_tags = env_bool("INKLING_RAW_TAGS")
-        .or(file_cfg.raw_tags)
-        .unwrap_or(false);
+    let mut raw_tags = env_bool("RAW_TAGS").or(file_cfg.raw_tags).unwrap_or(false);
     let mut greedy = false;
-    let mut max_tokens_opt: Option<usize> =
-        env_parsed("INKLING_MAX_TOKENS").or(file_cfg.max_tokens);
-    let mut emu = env_bool("INKLING_Q8_EMU")
+    let mut max_tokens_opt: Option<usize> = env_parsed("MAX_TOKENS").or(file_cfg.max_tokens);
+    let mut emu = env_bool("Q8_EMU")
         .or(file_cfg.emu)
         .unwrap_or_else(|| ForwardOpts::from_env().emulate_ggml);
-    let mut reasoning_effort: Option<f32> =
-        env_parsed("INKLING_EFFORT").or(file_cfg.reasoning_effort);
-    let mut temp: f32 = env_parsed("INKLING_TEMP").or(file_cfg.temp).unwrap_or(0.7);
-    let mut top_k: usize = env_parsed("INKLING_TOP_K").or(file_cfg.top_k).unwrap_or(40);
-    let mut top_p: f32 = env_parsed("INKLING_TOP_P").or(file_cfg.top_p).unwrap_or(0.95);
-    let mut min_p: f32 = env_parsed("INKLING_MIN_P").or(file_cfg.min_p).unwrap_or(0.05);
-    let mut rep_penalty: f32 = env_parsed("INKLING_REP_PENALTY")
+    let mut reasoning_effort: Option<f32> = env_parsed("EFFORT").or(file_cfg.reasoning_effort);
+    let mut temp: f32 = env_parsed("TEMP").or(file_cfg.temp).unwrap_or(0.7);
+    let mut top_k: usize = env_parsed("TOP_K").or(file_cfg.top_k).unwrap_or(40);
+    let mut top_p: f32 = env_parsed("TOP_P").or(file_cfg.top_p).unwrap_or(0.95);
+    let mut min_p: f32 = env_parsed("MIN_P").or(file_cfg.min_p).unwrap_or(0.05);
+    let mut rep_penalty: f32 = env_parsed("REP_PENALTY")
         .or(file_cfg.rep_penalty)
         .unwrap_or(1.0);
-    let mut seed: u64 = env_parsed("INKLING_SEED").or(file_cfg.seed).unwrap_or(42);
+    let mut seed: u64 = env_parsed("SEED").or(file_cfg.seed).unwrap_or(42);
     let mut stop_strings: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -387,7 +371,7 @@ fn parse_cli() -> Cli {
     });
 
     let peak_bw_gbs = cli_peak_bw
-        .or_else(|| env_parsed("INKLING_PEAK_BW_GBS"))
+        .or_else(|| env_parsed("PEAK_BW_GBS"))
         .or(file_cfg.peak_bw_gbs)
         .unwrap_or(M2_PEAK_BW_GBS);
 

@@ -1,8 +1,8 @@
-//! `inkling-rs`: custom Rust inference engine for Thinking Machines' Inkling-2-Mini (`inkling2_loop`).
+//! `silicon-infer`: custom Rust + Apple Metal GGUF inference engine for Apple Silicon.
 //!
-//! Exposing a library crate (`lib.rs`) lets `src/main.rs`, `tests/`, `examples/`, and future
-//! binaries (`loadgen`, `compare`) share the exact same GGUF loader, quantization kernels, and
-//! model execution code without duplicating modules.
+//! Currently implements the `inkling2_loop` architecture (Inkling-2-Mini) alongside reusable
+//! GGUF loading, zero-copy Metal weight binding, 15 GGML quantization/GEMM kernels, sampling,
+//! and an OpenAI-compatible HTTP server.
 
 pub mod chat;
 pub mod config;

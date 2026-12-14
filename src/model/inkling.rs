@@ -33,16 +33,15 @@ use crate::quant;
 /// Runtime execution options for `Inkling2Model::forward_token`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ForwardOpts {
-    /// When true (or `INKLING_Q8_EMU=1`), emulates `llama.cpp` CPU's activation quantization
-    /// (`Q8_K` / `Q8_0` / `BF16` per weight type's `vec_dot_type`) and `f16` KV cache rounding.
+    /// When true (or `SILICON_INFER_Q8_EMU=1` / `INKLING_Q8_EMU=1`), emulates `llama.cpp` CPU's
+    /// activation quantization (`Q8_K` / `Q8_0` / `BF16` per weight type's `vec_dot_type`) and
+    /// `f16` KV cache rounding.
     pub emulate_ggml: bool,
 }
 
 impl ForwardOpts {
     pub fn from_env() -> Self {
-        let emulate_ggml = std::env::var("INKLING_Q8_EMU")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let emulate_ggml = crate::config::env_bool("Q8_EMU").unwrap_or(false);
         Self { emulate_ggml }
     }
 }

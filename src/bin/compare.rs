@@ -1,7 +1,7 @@
-//! Step 0c comparison harness: diffs `inkling-rs` against `tools/dump_ref` (`llama.cpp` CPU).
+//! Step 0c comparison harness: diffs `silicon-infer` against `tools/dump_ref` (`llama.cpp` CPU).
 //!
 //! Usage:
-//!   INKLING_MODEL=/path/to/model.gguf cargo run --release --bin compare -- \
+//!   SILICON_INFER_MODEL=/path/to/model.gguf cargo run --release --bin compare -- \
 //!       --ref-dir golden/ref --prompt "The capital of France is" --emu both
 //!
 //! Metrics reported:
@@ -23,12 +23,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use inkling_rs::config::{Inkling2Config, RuntimeConfig, DEFAULT_REF_DIR};
-use inkling_rs::gguf::GgufFile;
-use inkling_rs::mmap::MmapFile;
-use inkling_rs::model::inkling::{ForwardOpts, Inkling2Model};
-use inkling_rs::model::kv_cache::ModelState;
-use inkling_rs::tokenizer::Tokenizer;
+use silicon_infer::config::{env_var, Inkling2Config, RuntimeConfig, DEFAULT_REF_DIR};
+use silicon_infer::gguf::GgufFile;
+use silicon_infer::mmap::MmapFile;
+use silicon_infer::model::inkling::{ForwardOpts, Inkling2Model};
+use silicon_infer::model::kv_cache::ModelState;
+use silicon_infer::tokenizer::Tokenizer;
 
 const DEFAULT_PROMPT: &str = "The capital of France is";
 
@@ -410,7 +410,7 @@ fn run_comparison(
 fn main() {
     let mut config_path: Option<PathBuf> = None;
     let mut cli_model: Option<String> = None;
-    let mut prompt = env::var("INKLING_PROMPT").unwrap_or_else(|_| DEFAULT_PROMPT.to_string());
+    let mut prompt = env_var("PROMPT").unwrap_or_else(|| DEFAULT_PROMPT.to_string());
     let mut cli_ref_dir: Option<String> = None;
     let mut emu_mode = String::from("both");
     let mut max_steps: Option<usize> = None;
@@ -446,10 +446,10 @@ fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "Usage: compare [options]\n\
-                     \x20 -c, --config <path>    JSON config file (or $INKLING_CONFIG)\n\
-                     \x20 -m, --model <path>     GGUF model path (or $INKLING_MODEL / config)\n\
-                     \x20 -p, --prompt <text>    Prompt (or $INKLING_PROMPT; default: \"{DEFAULT_PROMPT}\")\n\
-                     \x20 -r, --ref-dir <dir>    Reference dump dir (or $INKLING_REF_DIR; default: {DEFAULT_REF_DIR})\n\
+                     \x20 -c, --config <path>    JSON config file (or $SILICON_INFER_CONFIG)\n\
+                     \x20 -m, --model <path>     GGUF model path (or $SILICON_INFER_MODEL / config)\n\
+                     \x20 -p, --prompt <text>    Prompt (or $SILICON_INFER_PROMPT; default: \"{DEFAULT_PROMPT}\")\n\
+                     \x20 -r, --ref-dir <dir>    Reference dump dir (or $SILICON_INFER_REF_DIR; default: {DEFAULT_REF_DIR})\n\
                      \x20     --emu <both|on|off> Run with GGML emulation on, off, or both (default: both)\n\
                      \x20     --max-steps <N>     Limit to first N prompt tokens"
                 );

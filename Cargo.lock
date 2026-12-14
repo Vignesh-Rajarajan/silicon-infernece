@@ -59,19 +59,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "inkling-rs"
-version = "0.1.0"
-dependencies = [
- "minijinja",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "rayon",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -228,6 +215,19 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "silicon-infer"
+version = "0.1.0"
+dependencies = [
+ "minijinja",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

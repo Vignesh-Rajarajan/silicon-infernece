@@ -1,10 +1,10 @@
 //! Op-level bit-exactness check against a full llama.cpp graph dump (`dump_ref.sh -p "The"`):
 //! each op is fed llama.cpp's exact input tensors and its output is compared bit-for-bit.
-//! Usage: INKLING_MODEL=... cargo run --release --example op_oracle -- <dump_step_dir>
-use inkling_rs::config::resolve_model_path;
-use inkling_rs::gguf::GgufFile;
-use inkling_rs::mmap::MmapFile;
-use inkling_rs::quant;
+//! Usage: SILICON_INFER_MODEL=... cargo run --release --example op_oracle -- <dump_step_dir>
+use silicon_infer::config::resolve_model_path;
+use silicon_infer::gguf::GgufFile;
+use silicon_infer::mmap::MmapFile;
+use silicon_infer::quant;
 use std::path::Path;
 
 fn rd(dir: &Path, n: &str) -> Vec<f32> {
@@ -34,7 +34,7 @@ fn main() {
         quant::dequantize_row(i.ggml_type, b, &mut v);
         v
     };
-    let eps_cfg = inkling_rs::config::Inkling2Config::from_gguf(&g).unwrap().rms_norm_eps;
+    let eps_cfg = silicon_infer::config::Inkling2Config::from_gguf(&g).unwrap().rms_norm_eps;
 
     // RMS_NORM variants.
     let embd = rd(dir, "embd");

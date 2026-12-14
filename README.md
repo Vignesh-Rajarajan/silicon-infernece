@@ -1,14 +1,16 @@
-# inkling-rs
+# silicon-infer
 
-A from-scratch Rust + Apple Metal inference engine for **Inkling-2-Mini** (`inkling2_loop`, 26.4B parameters, 7.23 GiB `UD-IQ1_S` GGUF), built to run locally on a **16 GB MacBook Air M2** with zero C++/llama.cpp runtime dependencies.
+A from-scratch Rust + Apple Metal GGUF inference engine built for **Apple Silicon** (developed and tuned on a **16 GB MacBook Air M2**), with zero C++/llama.cpp runtime dependencies.
 
-It ships with a zero-copy `mmap` GGUF loader, 15 GGML quantization kernels (CPU integer `vec_dot` + Metal SIMD-group / `simdgroup_half8x8` MMA), an interactive multi-turn REPL, a local OpenAI-compatible HTTP/SSE server, and bit-exact parity tooling against `llama.cpp`.
+It ships with a zero-copy `mmap` GGUF loader, 15 GGML quantization kernels (CPU integer `vec_dot` + Metal SIMD-group / `simdgroup_half8x8` MMA), an interactive multi-turn REPL, a local OpenAI-compatible HTTP/SSE server, and bit-exact parity tooling against `llama.cpp`. Currently implements the **`inkling2_loop`** architecture (**Inkling-2-Mini**, 26.4B params, 7.23 GiB `UD-IQ1_S`), with a reusable GGUF/Metal foundation designed to expand to standard open models.
 
 > For the deep-dive engineering notebook—how we debugged the graph, hit 32/32 greedy parity, and profiled our way from `0.19 tok/s` to `16+ tok/s` decode and `46+ tok/s` prefill—see [`LEARNINGS.md`](LEARNINGS.md).
 
 ---
 
 ## Performance (Apple M2 MacBook Air, 16 GB, 100 GB/s Unified Memory)
+
+Measured on Inkling-2-Mini (`UD-IQ1_S`, 7.23 GiB):
 
 | Path | Speed | Notes |
 |---|---|---|
@@ -27,7 +29,7 @@ It ships with a zero-copy `mmap` GGUF loader, 15 GGML quantization kernels (CPU 
 - **macOS on Apple Silicon** (M1/M2/M3/M4) for `--backend metal`
   - Works with Xcode Command Line Tools alone: `build.rs` tries AOT `xcrun metal` compilation first and falls back seamlessly to runtime `newLibraryWithSource` (~150 ms).
   - CPU execution (`--backend cpu`) builds and runs on any platform.
-- An **Inkling-2-Mini GGUF** file (e.g., `Inkling-2-Mini-UD-IQ1_S.gguf`).
+- A supported GGUF model file (currently `inkling2_loop`, e.g., `Inkling-2-Mini-UD-IQ1_S.gguf`).
 
 ---
 
@@ -35,28 +37,30 @@ It ships with a zero-copy `mmap` GGUF loader, 15 GGML quantization kernels (CPU 
 
 ### 1. Configure your model path
 
-`inkling-rs` resolves configuration in strict priority order:
+`silicon-infer` resolves configuration in strict priority order:
 
-**CLI flags > `INKLING_*` environment variables > JSON config file > built-in defaults**
+**CLI flags > `SILICON_INFER_*` environment variables > JSON config file > built-in defaults**
+
+*(Legacy `INKLING_*` environment variables and `inkling.json` are still accepted as lower-priority fallbacks for backwards compatibility.)*
 
 Config files are discovered automatically in this order:
 1. `-c` / `--config <path>`
-2. `$INKLING_CONFIG`
-3. `./inkling.json` *(gitignored)*
-4. `$XDG_CONFIG_HOME/inkling-rs/config.json` (or `~/.config/inkling-rs/config.json`)
+2. `$SILICON_INFER_CONFIG`
+3. `./silicon-infer.json` *(gitignored)*
+4. `$XDG_CONFIG_HOME/silicon-infer/config.json` (or `~/.config/silicon-infer/config.json`)
 
 The easiest setup for local development is copying the example config:
 
 ```bash
-cp inkling.example.json inkling.json
-# Edit "model_path" in inkling.json to point to your GGUF file (supports ~/...)
+cp silicon-infer.example.json silicon-infer.json
+# Edit "model_path" in silicon-infer.json to point to your GGUF file (supports ~/...)
 ```
 
 Or pass it via environment variable or CLI flag:
 
 ```bash
-export INKLING_MODEL=/path/to/Inkling-2-Mini-UD-IQ1_S.gguf
-# or pass `-m /path/to/Inkling-2-Mini-UD-IQ1_S.gguf` to any command
+export SILICON_INFER_MODEL=/path/to/model.gguf
+# or pass `-m /path/to/model.gguf` to any command
 ```
 
 ### 2. Build
@@ -128,42 +132,42 @@ cargo run --release -- --backend metal --bench --greedy -n 32 "The capital of Fr
 cargo run --release -- --backend metal --profile -n 2
 ```
 
-> Running on M2 Pro/Max, M3, or M4? Pass `--peak-bw <GB/s>` (or `INKLING_PEAK_BW_GBS` / `"peak_bw_gbs"` in `inkling.json`) to calibrate the `% peak` bandwidth column to your chip.
+> Running on M2 Pro/Max, M3, or M4? Pass `--peak-bw <GB/s>` (or `SILICON_INFER_PEAK_BW_GBS` / `"peak_bw_gbs"` in `silicon-infer.json`) to calibrate the `% peak` bandwidth column to your chip.
 
 ---
 
 ## Configuration Reference
 
-All options can be set via CLI flags, `INKLING_*` environment variables, or `inkling.json` (see [`inkling.example.json`](inkling.example.json)):
+All options can be set via CLI flags, `SILICON_INFER_*` environment variables (legacy `INKLING_*` also accepted), or `silicon-infer.json` (see [`silicon-infer.example.json`](silicon-infer.example.json)):
 
 | CLI Flag | Environment Variable | JSON Key | Default | Description |
 |---|---|---|---|---|
-| `-c, --config <path>` | `INKLING_CONFIG` | — | auto-lookup | Explicit JSON config file |
-| `-m, --model <path>` | `INKLING_MODEL` | `model_path` | *(required)* | Path to GGUF model (`~/` supported) |
-| `--backend <cpu\|metal>` | `INKLING_BACKEND` | `backend` | `cpu` (`metal` for `--repl`/`--serve`) | Execution backend |
-| `--ctx-size <N>` | `INKLING_CTX_SIZE` | `ctx_size` | `4096` | Global KV cache context capacity |
-| `--peak-bw <GB/s>` | `INKLING_PEAK_BW_GBS` | `peak_bw_gbs` | `100.0` | Peak memory bandwidth for `--bench` % |
-| `--host <addr>` | `INKLING_HOST` | `host` | `127.0.0.1` | Bind address for `--serve` |
-| `--port <N>` | `INKLING_PORT` | `port` | `8080` | Bind port for `--serve` |
-| `-n, --max-tokens <N>` | `INKLING_MAX_TOKENS` | `max_tokens` | `64` (`1024` REPL/serve, `32` check) | Maximum tokens to generate |
-| `--system <text>` | `INKLING_SYSTEM` | `system_prompt` | none | Optional system message |
-| `--effort <f>` | `INKLING_EFFORT` | `reasoning_effort` | template default | Reasoning effort (`0.0..0.99`) |
-| `--temp <f>` | `INKLING_TEMP` | `temp` | `0.7` | Sampling temperature (`--greedy` overrides) |
-| `--top-k <N>` | `INKLING_TOP_K` | `top_k` | `40` | Top-k cutoff (`0` disables) |
-| `--top-p <f>` | `INKLING_TOP_P` | `top_p` | `0.95` | Top-p nucleus cutoff |
-| `--min-p <f>` | `INKLING_MIN_P` | `min_p` | `0.05` | Min-p cutoff |
-| `--rep-penalty <f>` | `INKLING_REP_PENALTY` | `rep_penalty` | `1.0` | Repetition penalty |
-| `--seed <u64>` | `INKLING_SEED` | `seed` | `42` | PRNG seed |
-| `--emu` | `INKLING_Q8_EMU` | `emu` | `false` | GGML `Q8_K`/`Q8_0`/`BF16` CPU emulation |
-| `--hide-thinking` | `INKLING_HIDE_THINKING` | `hide_thinking` | `false` | Hide thinking blocks in chat/REPL |
-| `--raw-tags` | `INKLING_RAW_TAGS` | `raw_tags` | `false` | Print raw special chat tags |
-| `-r, --ref-dir <dir>` | `INKLING_REF_DIR` | `ref_dir` | `golden/ref` | Reference dump dir (`compare`/tests) |
+| `-c, --config <path>` | `SILICON_INFER_CONFIG` | — | auto-lookup | Explicit JSON config file |
+| `-m, --model <path>` | `SILICON_INFER_MODEL` | `model_path` | *(required)* | Path to GGUF model (`~/` supported) |
+| `--backend <cpu\|metal>` | `SILICON_INFER_BACKEND` | `backend` | `cpu` (`metal` for `--repl`/`--serve`) | Execution backend |
+| `--ctx-size <N>` | `SILICON_INFER_CTX_SIZE` | `ctx_size` | `4096` | Global KV cache context capacity |
+| `--peak-bw <GB/s>` | `SILICON_INFER_PEAK_BW_GBS` | `peak_bw_gbs` | `100.0` | Peak memory bandwidth for `--bench` % |
+| `--host <addr>` | `SILICON_INFER_HOST` | `host` | `127.0.0.1` | Bind address for `--serve` |
+| `--port <N>` | `SILICON_INFER_PORT` | `port` | `8080` | Bind port for `--serve` |
+| `-n, --max-tokens <N>` | `SILICON_INFER_MAX_TOKENS` | `max_tokens` | `64` (`1024` REPL/serve, `32` check) | Maximum tokens to generate |
+| `--system <text>` | `SILICON_INFER_SYSTEM` | `system_prompt` | none | Optional system message |
+| `--effort <f>` | `SILICON_INFER_EFFORT` | `reasoning_effort` | template default | Reasoning effort (`0.0..0.99`) |
+| `--temp <f>` | `SILICON_INFER_TEMP` | `temp` | `0.7` | Sampling temperature (`--greedy` overrides) |
+| `--top-k <N>` | `SILICON_INFER_TOP_K` | `top_k` | `40` | Top-k cutoff (`0` disables) |
+| `--top-p <f>` | `SILICON_INFER_TOP_P` | `top_p` | `0.95` | Top-p nucleus cutoff |
+| `--min-p <f>` | `SILICON_INFER_MIN_P` | `min_p` | `0.05` | Min-p cutoff |
+| `--rep-penalty <f>` | `SILICON_INFER_REP_PENALTY` | `rep_penalty` | `1.0` | Repetition penalty |
+| `--seed <u64>` | `SILICON_INFER_SEED` | `seed` | `42` | PRNG seed |
+| `--emu` | `SILICON_INFER_Q8_EMU` | `emu` | `false` | GGML `Q8_K`/`Q8_0`/`BF16` CPU emulation |
+| `--hide-thinking` | `SILICON_INFER_HIDE_THINKING` | `hide_thinking` | `false` | Hide thinking blocks in chat/REPL |
+| `--raw-tags` | `SILICON_INFER_RAW_TAGS` | `raw_tags` | `false` | Print raw special chat tags |
+| `-r, --ref-dir <dir>` | `SILICON_INFER_REF_DIR` | `ref_dir` | `golden/ref` | Reference dump dir (`compare`/tests) |
 
 ---
 
 ## Architecture Overview
 
-### How Inkling-2-Mini Executes
+### Currently Supported Architecture: `inkling2_loop`
 Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 - **Looped execution (24 physical layers → 48 logical visits):** `0..6` prelude, `6..18` looped core × 3 passes (with rank-64 `loop_*_ctrl` controllers), and `18..24` epilogue. Each of the 48 visits owns independent KV and short-conv state.
 - **Block Depth Residual Attention (`AttnResBank`):** Freezes residual blocks every 6 visits and attends over past blocks rather than plain residual addition.
@@ -174,35 +178,35 @@ Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 ### Repository Layout
 
 ```text
-├── build.rs                 # Concatenates kernels/*.metal; AOT xcrun metal w/ runtime fallback
-├── inkling.example.json     # Example runtime configuration file
-├── LEARNINGS.md             # Full engineering & optimization journal
+├── build.rs                     # Concatenates kernels/*.metal; AOT xcrun metal w/ runtime fallback
+├── silicon-infer.example.json   # Example runtime configuration file
+├── LEARNINGS.md                 # Full engineering & optimization journal
 ├── kernels/
-│   ├── dequant.metal        # 15 GGML decode dot/matvec kernels + embedding lookup
-│   ├── ops.metal            # RMSNorm, static/dynamic short-convs, AttnRes, F16 loop ctrl
-│   ├── moe.metal            # Zero-readback GPU decode router, fused gate+up, Q2_0 down
-│   ├── attention.metal      # Q/K/V/R prep, F16 ring/global KV append, online-softmax + sink
-│   └── prefill.metal        # simdgroup_half8x8 16×64 GEMM, zero-atomic bucketed MoE, causal attn
+│   ├── dequant.metal            # 15 GGML decode dot/matvec kernels + embedding lookup
+│   ├── ops.metal                # RMSNorm, static/dynamic short-convs, AttnRes, F16 loop ctrl
+│   ├── moe.metal                # Zero-readback GPU decode router, fused gate+up, Q2_0 down
+│   ├── attention.metal          # Q/K/V/R prep, F16 ring/global KV append, online-softmax + sink
+│   └── prefill.metal            # simdgroup_half8x8 16×64 GEMM, zero-atomic bucketed MoE, causal attn
 ├── src/
-│   ├── main.rs              # CLI, REPL, --check, --bench, --profile
-│   ├── server.rs            # Zero-dep OpenAI-compatible HTTP/SSE server + prefix KV reuse
-│   ├── config.rs            # Inkling2Config (GGUF) + RuntimeConfig (CLI/env/JSON)
-│   ├── gguf.rs / mmap.rs    # Fast BufReader::seek_relative GGUF parser + zero-copy mmap
-│   ├── tokenizer.rs         # GPT-2 byte-level BPE + atomic special-token splitting
-│   ├── chat.rs              # MiniJinja chat_template renderer, StopCriteria, ChatStreamFormatter
-│   ├── sampler.rs           # Greedy / temp / top-k / top-p / min-p / repetition penalty
-│   ├── engine.rs            # High-level CPU generation loop
-│   ├── model/               # CPU reference forward pass, loop controllers, Ring/Grow KV store
-│   ├── ops/                 # CPU attention, MoE, short-conv, RMSNorm
-│   ├── quant/               # 15 GGML formats: dequantizers, Q8_K/Q8_0 act quant, integer vec_dot
-│   ├── metal/               # MTLDevice/pipelines, zero-copy NoCopy buffers, 1-cmd-buffer graph
-│   └── bin/compare.rs       # Automated tensor/logits diff harness vs llama.cpp dumps
+│   ├── main.rs                  # CLI, REPL, --check, --bench, --profile
+│   ├── server.rs                # Zero-dep OpenAI-compatible HTTP/SSE server + prefix KV reuse
+│   ├── config.rs                # Inkling2Config (GGUF) + RuntimeConfig (CLI/env/JSON)
+│   ├── gguf.rs / mmap.rs        # Fast BufReader::seek_relative GGUF parser + zero-copy mmap
+│   ├── tokenizer.rs             # GPT-2 byte-level BPE + atomic special-token splitting
+│   ├── chat.rs                  # MiniJinja chat_template renderer, StopCriteria, ChatStreamFormatter
+│   ├── sampler.rs               # Greedy / temp / top-k / top-p / min-p / repetition penalty
+│   ├── engine.rs                # High-level CPU generation loop
+│   ├── model/                   # CPU reference forward pass, loop controllers, Ring/Grow KV store
+│   ├── ops/                     # CPU attention, MoE, short-conv, RMSNorm
+│   ├── quant/                   # 15 GGML formats: dequantizers, Q8_K/Q8_0 act quant, integer vec_dot
+│   ├── metal/                   # MTLDevice/pipelines, zero-copy NoCopy buffers, 1-cmd-buffer graph
+│   └── bin/compare.rs           # Automated tensor/logits diff harness vs llama.cpp dumps
 ├── scripts/
-│   ├── dump_ref.sh          # Builds & runs tools/dump_ref.c against Homebrew libllama
-│   └── generate_oracle.py   # Generates Python gguf.quants dequantization golden vectors
-├── tools/dump_ref.c         # CPU-only libllama intermediate tensor & logits dumper
-├── tests/                   # Quant oracle unit tests + 32-token greedy parity tests
-└── examples/                # ggml_oracle, op_oracle, moe_isolate, tensor_types
+│   ├── dump_ref.sh              # Builds & runs tools/dump_ref.c against Homebrew libllama
+│   └── generate_oracle.py       # Generates Python gguf.quants dequantization golden vectors
+├── tools/dump_ref.c             # CPU-only libllama intermediate tensor & logits dumper
+├── tests/                       # Quant oracle unit tests + 32-token greedy parity tests
+└── examples/                    # ggml_oracle, op_oracle, moe_isolate, tensor_types
 ```
 
 ---
@@ -214,7 +218,7 @@ Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 cargo test --all-targets
 
 # Run full 32-token greedy parity tests against llama.cpp reference dumps
-# (generate dumps first with: ./scripts/dump_ref.sh -m $INKLING_MODEL --greedy 32)
+# (generate dumps first with: ./scripts/dump_ref.sh -m $SILICON_INFER_MODEL --greedy 32)
 cargo test --release --test decode_parity -- --ignored --nocapture
 
 # Diff every layer & logit against llama.cpp CPU
@@ -226,13 +230,17 @@ cargo run --release --example tensor_types -- /path/to/model.gguf
 
 ---
 
-## Model Compatibility
+## Model Compatibility & Roadmap
 
-**Current scope:** `inkling-rs` currently executes the **`inkling2_loop`** architecture only (Inkling-2-Mini). Standard open models such as Llama 3, Qwen 2.5/3, Mistral, Gemma, or DeepSeek will be rejected at load time (`general.architecture != "inkling2_loop"`), because their forward pass uses RoPE + SwiGLU + standard residual blocks rather than Inkling-2's looped core, depth-residual attention, short convolutions, and NoPE relative-bias attention.
+**Current scope:** `silicon-infer` currently executes the **`inkling2_loop`** architecture only (Inkling-2-Mini). Standard open models such as Llama 3, Qwen 2.5/3, Mistral, Gemma, or DeepSeek will be rejected at load time (`general.architecture != "inkling2_loop"`), because their forward pass uses RoPE + SwiGLU + standard residual blocks rather than Inkling-2's looped core, depth-residual attention, short convolutions, and NoPE relative-bias attention.
 
-**What is reusable if extending to standard open models:**
+**What is already model-agnostic and reusable:**
 - Generic GGUF loader (`src/gguf.rs`), zero-copy `mmap` (`src/mmap.rs`), and Metal `newBufferWithBytesNoCopy` binding (`src/metal/buffers.rs`)
 - CPU & Metal quantization/GEMM kernels for 15 GGML formats (including `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`)
 - Byte-level BPE tokenizer (`src/tokenizer.rs`), sampling (`src/sampler.rs`), and the OpenAI HTTP/SSE server (`src/server.rs`)
 
-Adding Llama/Qwen-family support would primarily require a `ModelArch` abstraction, RoPE + SwiGLU + standard GQA attention kernels, optional `Q4_0`/`Q3_K`/`Q2_K` quant kernels for broader community GGUFs, and template-driven thinking/turn tags.
+**To add standard open models (Llama 3 / Qwen 2.5–3 / Mistral):**
+1. Add a `ModelArch` dispatch layer (`Inkling2` vs `Llama` / `Qwen`) keyed off `general.architecture`.
+2. Add RoPE, SwiGLU, and standard GQA causal attention kernels (reusing the existing `matvec_*` and `simdgroup_half8x8` GEMM kernels).
+3. Add `Q4_0` / `Q3_K` / `Q2_K` kernels if targeting community GGUFs outside `Q4_K`/`Q6_K`/`Q8_0`.
+4. Make `ChatStreamFormatter` / `TagRouter` / REPL turns template-driven (supporting `<think>...</think>` and arbitrary Jinja chat templates).

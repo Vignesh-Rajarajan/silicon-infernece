@@ -1,5 +1,5 @@
-use inkling_rs::config::resolve_model_path;
-use inkling_rs::gguf;
+use silicon_infer::config::resolve_model_path;
+use silicon_infer::gguf;
 use std::collections::BTreeMap;
 
 fn main() {

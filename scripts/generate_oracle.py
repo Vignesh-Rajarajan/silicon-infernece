@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Milestone 3 Test Oracle Generator (`inkling-rs`)
+Milestone 3 Test Oracle Generator (`silicon-infer`)
 
 Parses the GGUF header directly (so newer types like Q2_0=42 or NVFP4=40 don't crash
 older `gguf.GGUFReader` enum checks), then calls `gguf.quants.dequantize` on every
@@ -8,7 +8,7 @@ quantization type supported by the installed `gguf` package, writing golden floa
 reference vectors into `golden/` for `cargo test`.
 
 Usage:
-    INKLING_MODEL=/path/to/model.gguf .venv/bin/python scripts/generate_oracle.py
+    SILICON_INFER_MODEL=/path/to/model.gguf .venv/bin/python scripts/generate_oracle.py
     # or: .venv/bin/python scripts/generate_oracle.py /path/to/model.gguf
     cargo test --release -- --nocapture
 """
@@ -21,26 +21,34 @@ import numpy as np
 import gguf
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT_DIR = os.path.expanduser(os.environ.get("INKLING_GOLDEN_DIR") or os.path.join(REPO_ROOT, "golden"))
+OUT_DIR = os.path.expanduser(
+    os.environ.get("SILICON_INFER_GOLDEN_DIR")
+    or os.environ.get("INKLING_GOLDEN_DIR")
+    or os.path.join(REPO_ROOT, "golden")
+)
 
 
 def resolve_model_path():
     if len(sys.argv) > 1 and sys.argv[1].strip():
         return os.path.expanduser(sys.argv[1].strip())
-    env_model = os.environ.get("INKLING_MODEL", "").strip()
-    if env_model:
-        return os.path.expanduser(env_model)
+    for key in ("SILICON_INFER_MODEL", "INKLING_MODEL"):
+        env_model = os.environ.get(key, "").strip()
+        if env_model:
+            return os.path.expanduser(env_model)
 
     candidates = []
-    env_cfg = os.environ.get("INKLING_CONFIG", "").strip()
-    if env_cfg:
-        candidates.append(os.path.expanduser(env_cfg))
+    for key in ("SILICON_INFER_CONFIG", "INKLING_CONFIG"):
+        env_cfg = os.environ.get(key, "").strip()
+        if env_cfg:
+            candidates.append(os.path.expanduser(env_cfg))
+    candidates.append(os.path.join(REPO_ROOT, "silicon-infer.json"))
     candidates.append(os.path.join(REPO_ROOT, "inkling.json"))
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    if xdg:
-        candidates.append(os.path.join(xdg, "inkling-rs", "config.json"))
-    else:
-        candidates.append(os.path.expanduser("~/.config/inkling-rs/config.json"))
+    for app_dir in ("silicon-infer", "inkling-rs"):
+        if xdg:
+            candidates.append(os.path.join(xdg, app_dir, "config.json"))
+        else:
+            candidates.append(os.path.expanduser(f"~/.config/{app_dir}/config.json"))
 
     for cfg_path in candidates:
         if os.path.isfile(cfg_path):
@@ -51,8 +59,8 @@ def resolve_model_path():
                 return os.path.expanduser(mp)
 
     print(
-        "error: model path not configured. Pass as arg 1, set $INKLING_MODEL, "
-        "or configure `model_path` in inkling.json.",
+        "error: model path not configured. Pass as arg 1, set $SILICON_INFER_MODEL, "
+        "or configure `model_path` in silicon-infer.json.",
         file=sys.stderr,
     )
     sys.exit(1)

@@ -196,7 +196,7 @@ impl MetalDevice {
 fn load_library(
     device: &ProtocolObject<dyn MTLDevice>,
 ) -> io::Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
-    if let Some(path) = option_env!("INKLING_METALLIB") {
+    if let Some(path) = option_env!("SILICON_INFER_METALLIB") {
         if std::path::Path::new(path).exists() {
             let ns_path = NSString::from_str(path);
             let url = NSURL::fileURLWithPath(&ns_path);

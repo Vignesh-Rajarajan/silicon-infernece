@@ -1,7 +1,7 @@
 //! Runs our L1 `gate_up` kernel on llama.cpp's exact FFN input (`norm-1__1 * ffn_norm`) and
 //! compares against llama.cpp's `ffn_moe_gate_up-1`, isolating kernel error from upstream drift.
 //! Usage: cargo run --release --example moe_isolate -- <ref_step_dir> [layer]
-use inkling_rs::{config::resolve_model_path, gguf::GgufFile, mmap::MmapFile, quant};
+use silicon_infer::{config::resolve_model_path, gguf::GgufFile, mmap::MmapFile, quant};
 use std::path::Path;
 
 fn read_ref(p: &Path) -> Vec<f32> {

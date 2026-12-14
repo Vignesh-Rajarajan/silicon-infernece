@@ -1,4 +1,4 @@
-//! Build script: compiles `kernels/*.metal` into `$OUT_DIR/inkling.metallib` on macOS
+//! Build script: compiles `kernels/*.metal` into `$OUT_DIR/silicon_infer.metallib` on macOS
 //! using `xcrun -sdk macosx metal` + `metallib`. If the Xcode Metal CLI toolchain is not
 //! installed (e.g. Command Line Tools only), emits a warning and lets `src/metal/device.rs`
 //! fall back to runtime `newLibraryWithSource` seamlessly.
@@ -26,9 +26,9 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let combined_metal = out_dir.join("inkling_all.metal");
-    let air_path = out_dir.join("inkling.air");
-    let metallib_path = out_dir.join("inkling.metallib");
+    let combined_metal = out_dir.join("silicon_infer_all.metal");
+    let air_path = out_dir.join("silicon_infer.air");
+    let metallib_path = out_dir.join("silicon_infer.metallib");
 
     // Concatenate all shader sources in dependency order so a single Metal library is built.
     let mut source = String::new();
@@ -77,7 +77,7 @@ fn main() {
 
     if lib_ok {
         println!(
-            "cargo:rustc-env=INKLING_METALLIB={}",
+            "cargo:rustc-env=SILICON_INFER_METALLIB={}",
             metallib_path.display()
         );
     } else {

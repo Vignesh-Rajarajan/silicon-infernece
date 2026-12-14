@@ -8,11 +8,11 @@
 use std::fs;
 use std::path::Path;
 
-use inkling_rs::config::resolve_model_path;
-use inkling_rs::gguf::{GgmlType, GgufFile};
-use inkling_rs::mmap::MmapFile;
-use inkling_rs::quant;
-use inkling_rs::quant::fp4::{bf16_to_f32, f16_to_f32, ue4m3_to_f32_half};
+use silicon_infer::config::resolve_model_path;
+use silicon_infer::gguf::{GgmlType, GgufFile};
+use silicon_infer::mmap::MmapFile;
+use silicon_infer::quant;
+use silicon_infer::quant::fp4::{bf16_to_f32, f16_to_f32, ue4m3_to_f32_half};
 
 #[test]
 fn test_scalar_float_converters() {
@@ -100,8 +100,8 @@ fn test_against_python_gguf_oracle() {
         }
         Err(_) => {
             eprintln!(
-                "Skipping golden oracle test (INKLING_MODEL not set and no inkling.json configured). \
-                 Set INKLING_MODEL=/path/to/model.gguf to run full oracle checks."
+                "Skipping golden oracle test (SILICON_INFER_MODEL not set and no silicon-infer.json configured). \
+                 Set SILICON_INFER_MODEL=/path/to/model.gguf to run full oracle checks."
             );
             return;
         }
@@ -156,7 +156,7 @@ fn test_against_python_gguf_oracle() {
 
 #[test]
 fn test_f32_to_f16_and_bf16_roundtrip() {
-    use inkling_rs::quant::fp4::{f32_to_bf16, f32_to_f16};
+    use silicon_infer::quant::fp4::{f32_to_bf16, f32_to_f16};
 
     for &v in &[0.0f32, -0.0, 1.0, -2.0, 0.5, 65504.0, 2.0f32.powi(-24), 1.25] {
         let h = f32_to_f16(v);
@@ -173,7 +173,7 @@ fn test_f32_to_f16_and_bf16_roundtrip() {
 
 #[test]
 fn test_act_quant_q8_0_and_q8_k() {
-    use inkling_rs::quant::act_quant::{
+    use silicon_infer::quant::act_quant::{
         act_quant_for_weight, dequantize_q8_k, quantize_q8_0, quantize_q8_k, ActQuantKind,
     };
 

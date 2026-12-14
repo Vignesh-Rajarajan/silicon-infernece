@@ -342,7 +342,7 @@ pub fn run_metal_server(
                         "id": cfg.name,
                         "object": "model",
                         "created": unix_timestamp(),
-                        "owned_by": "inkling-rs"
+                        "owned_by": "silicon-infer"
                     }]
                 })
                 .to_string();
@@ -484,7 +484,7 @@ fn handle_chat_completions(
     let stop = StopCriteria::default_for_tokenizer(tok, stop_strings);
     let do_stream = parsed.stream.unwrap_or(false);
     let model_name = parsed.model.unwrap_or_else(|| cfg.name.clone());
-    let completion_id = format!("chatcmpl-inkling-{req_id}");
+    let completion_id = format!("chatcmpl-si-{req_id}");
     let created = unix_timestamp();
 
     // Exact KV prefix reuse when the incoming prompt extends `cached_tokens`.

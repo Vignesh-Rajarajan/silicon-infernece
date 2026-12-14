@@ -3,8 +3,8 @@
 #
 # Examples:
 #   ./scripts/dump_ref.sh -m /path/to/model.gguf -p "The capital of France is"
-#   INKLING_MODEL=/path/to/model.gguf ./scripts/dump_ref.sh --greedy 32
-#   INKLING_MODEL=/path/to/model.gguf ./scripts/dump_ref.sh --filter "l_out-*,ffn_moe_*,attn_*"
+#   SILICON_INFER_MODEL=/path/to/model.gguf ./scripts/dump_ref.sh --greedy 32
+#   SILICON_INFER_MODEL=/path/to/model.gguf ./scripts/dump_ref.sh --filter "l_out-*,ffn_moe_*,attn_*"
 
 set -euo pipefail
 

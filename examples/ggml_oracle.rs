@@ -2,12 +2,12 @@
 //! `from_float` (activation quantization) and `vec_dot` kernels through FFI on real weight rows
 //! of the model, and compares them with our integer kernels bit-for-bit.
 //!
-//! Usage: INKLING_MODEL=... cargo run --release --example ggml_oracle [-- <ggml-cpu.so>]
+//! Usage: SILICON_INFER_MODEL=... cargo run --release --example ggml_oracle [-- <ggml-cpu.so>]
 //! Override library via CLI arg 1 or `$GGML_CPU_LIB`; otherwise auto-discovers Homebrew `ggml`.
-use inkling_rs::config::resolve_model_path;
-use inkling_rs::gguf::{GgmlType, GgufFile};
-use inkling_rs::mmap::MmapFile;
-use inkling_rs::quant::{self, int_dot};
+use silicon_infer::config::resolve_model_path;
+use silicon_infer::gguf::{GgmlType, GgufFile};
+use silicon_infer::mmap::MmapFile;
+use silicon_infer::quant::{self, int_dot};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 

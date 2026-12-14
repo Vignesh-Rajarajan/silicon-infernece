@@ -1,6 +1,8 @@
-# inkling-rs — A Beginner's Field Guide to Building an LLM Engine from Scratch
+# silicon-infer — A Beginner's Field Guide to Building an LLM Engine from Scratch
 
-This is our running notebook of **how we actually figured things out** while building `inkling-rs` (a custom Rust inference engine for **Inkling-2-Mini**, 26.4B params, on a **16 GB MacBook Air M2**).
+> *Note: This crate was originally developed as `inkling-rs` for Inkling-2-Mini and later renamed to **`silicon-infer`** as a generic Apple Silicon GGUF inference engine. Historical log entries below retain original names where helpful.*
+
+This is our running notebook of **how we actually figured things out** while building `silicon-infer` (initially targeting **Inkling-2-Mini**, 26.4B params, on a **16 GB MacBook Air M2**).
 
 Every learning below follows the same pattern:
 1. **What went wrong (or what we didn't know at first)**

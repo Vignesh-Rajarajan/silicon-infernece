@@ -1,9 +1,9 @@
 [package]
-name = "inkling-rs"
+name = "silicon-infer"
 version = "0.1.0"
 edition = "2021"
-default-run = "inkling-rs"
-description = "Custom Rust inference engine for Inkling-2-Mini (inkling2_loop) on Apple Silicon"
+default-run = "silicon-infer"
+description = "Custom Rust + Apple Metal GGUF inference engine for Apple Silicon"
 
 [dependencies]
 # Parallelizes quantized matvec across output rows while keeping per-row dot-product

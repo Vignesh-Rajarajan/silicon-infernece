@@ -1,5 +1,5 @@
 /*
- * tools/dump_ref.c — CPU-only libllama reference tensor & logits dumper for inkling-rs.
+ * tools/dump_ref.c — CPU-only libllama reference tensor & logits dumper for silicon-infer.
  *
  * Why this tool exists:
  * Comparing Rust's forward pass against llama.cpp via stdout logs is brittle and slow.
@@ -276,16 +276,18 @@ static llama_token argmax_logits(const float * logits, int32_t n_vocab) {
     return (llama_token)best_id;
 }
 
-static const char * env_or(const char * name, const char * fallback) {
-    const char * v = getenv(name);
-    return (v && v[0] != '\0') ? v : fallback;
+static const char * env_either(const char * primary, const char * fallback, const char * def) {
+    const char * v = getenv(primary);
+    if (v && v[0] != '\0') return v;
+    v = getenv(fallback);
+    return (v && v[0] != '\0') ? v : def;
 }
 
 static void print_usage(const char * prog) {
     fprintf(stderr,
         "Usage: %s [options]\n"
-        "  -m, --model <path>     GGUF model path (or $INKLING_MODEL; required)\n"
-        "  -p, --prompt <text>    Input prompt (or $INKLING_PROMPT; default: \"The capital of France is\")\n"
+        "  -m, --model <path>     GGUF model path (or $SILICON_INFER_MODEL / $INKLING_MODEL; required)\n"
+        "  -p, --prompt <text>    Input prompt (or $SILICON_INFER_PROMPT; default: \"The capital of France is\")\n"
         "  -o, --out <dir>        Output directory (default: golden/ref)\n"
         "  -f, --filter <globs>   Comma-separated tensor name globs (e.g. l_out-*,ffn_moe_*,attn_*)\n"
         "      --no-tensors       Skip cb_eval graph tensor dumps (only write logits / greedy.txt)\n"
@@ -296,8 +298,8 @@ static void print_usage(const char * prog) {
 }
 
 int main(int argc, char ** argv) {
-    const char * model_path = env_or("INKLING_MODEL", NULL);
-    const char * prompt     = env_or("INKLING_PROMPT", DEFAULT_PROMPT);
+    const char * model_path = env_either("SILICON_INFER_MODEL", "INKLING_MODEL", NULL);
+    const char * prompt     = env_either("SILICON_INFER_PROMPT", "INKLING_PROMPT", DEFAULT_PROMPT);
     const char * out_dir    = DEFAULT_OUT_DIR;
     const char * filter_arg = NULL;
     bool dump_tensors       = true;
@@ -333,7 +335,7 @@ int main(int argc, char ** argv) {
     }
 
     if (!model_path) {
-        fprintf(stderr, "error: model path required (-m/--model or $INKLING_MODEL)\n");
+        fprintf(stderr, "error: model path required (-m/--model or $SILICON_INFER_MODEL)\n");
         print_usage(argv[0]);
         return 1;
     }
