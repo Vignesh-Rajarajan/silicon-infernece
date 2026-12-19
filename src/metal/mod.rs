@@ -1,4 +1,4 @@
-//! Apple Silicon Metal GPU decode backend for Inkling-2-Mini.
+//! Apple Silicon Metal GPU inference backends.
 //!
 //! Architecture:
 //! - `device`: `MTLDevice`, `MTLCommandQueue`, precompiled `.metallib` (with runtime source
@@ -6,16 +6,168 @@
 //! - `buffers`: Zero-copy `mmap` weight binding (`newBufferWithBytesNoCopy`, 16 KB aligned),
 //!   constant-buffer `IqGrids`, packed F32 weight arena, scratch activations, and per-visit
 //!   ring/global KV + short-conv state buffers.
-//! - `graph`: Encodes the entire 48-visit looped forward pass into a single `MTLCommandBuffer`
-//!   (with zero CPU readback during MoE routing) and reports per-token GPU timing & bandwidth.
+//! - `graph`: Inkling-2-Mini 48-visit looped MoE forward pass (`MetalModel`).
+//! - `llama`: Standard RoPE + GQA + SwiGLU Transformer forward pass (`MetalLlamaModel`).
+//! - Unified dispatch (`AnyMetalModel`, `AnyMetalState`) auto-selected from `ModelConfig`.
 
 pub mod buffers;
 pub mod device;
 pub mod graph;
+pub mod llama;
+pub mod qwen35;
+
+use std::io;
 
 pub use buffers::MetalState;
 pub use device::MetalDevice;
 pub use graph::MetalModel;
+pub use llama::{MetalLlamaModel, MetalLlamaState};
+pub use qwen35::{MetalQwen35Model, MetalQwen35State};
+
+use crate::gguf::GgufFile;
+use crate::mmap::MmapFile;
+use crate::model::ModelConfig;
+
+/// Architecture-agnostic Metal GPU model.
+pub enum AnyMetalModel<'a> {
+    Inkling2(MetalModel<'a>),
+    Llama(MetalLlamaModel<'a>),
+    Qwen35(MetalQwen35Model<'a>),
+}
+
+/// Architecture-agnostic Metal GPU KV/recurrent state.
+pub enum AnyMetalState {
+    Inkling2(MetalState),
+    Llama(MetalLlamaState),
+    Qwen35(MetalQwen35State),
+}
+
+impl AnyMetalState {
+    pub fn pos(&self) -> usize {
+        match self {
+            Self::Inkling2(s) => s.pos,
+            Self::Llama(s) => s.pos,
+            Self::Qwen35(s) => s.pos,
+        }
+    }
+
+    pub fn max_ctx(&self) -> usize {
+        match self {
+            Self::Inkling2(s) => s.max_ctx,
+            Self::Llama(s) => s.max_ctx,
+            Self::Qwen35(s) => s.max_ctx,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        match self {
+            Self::Inkling2(s) => s.reset(),
+            Self::Llama(s) => s.reset(),
+            Self::Qwen35(s) => s.reset(),
+        }
+    }
+}
+
+impl<'a> AnyMetalModel<'a> {
+    pub fn load(cfg: ModelConfig, gguf: &GgufFile, mmap: &'a MmapFile) -> io::Result<Self> {
+        match cfg {
+            ModelConfig::Inkling2(c) => Ok(Self::Inkling2(MetalModel::load(c, gguf, mmap)?)),
+            ModelConfig::Llama(c) => Ok(Self::Llama(MetalLlamaModel::load(c, gguf, mmap)?)),
+            ModelConfig::Qwen35(c) => Ok(Self::Qwen35(MetalQwen35Model::load(c, gguf, mmap)?)),
+        }
+    }
+
+    pub fn dev(&self) -> &MetalDevice {
+        match self {
+            Self::Inkling2(m) => &m.dev,
+            Self::Llama(m) => &m.dev,
+            Self::Qwen35(m) => &m.dev,
+        }
+    }
+
+    pub fn is_inkling(&self) -> bool {
+        matches!(self, Self::Inkling2(_))
+    }
+
+    pub fn model_name(&self) -> &str {
+        match self {
+            Self::Inkling2(m) => &m.cfg.name,
+            Self::Llama(m) => &m.cfg.name,
+            Self::Qwen35(m) => &m.cfg.name,
+        }
+    }
+
+    pub fn new_state_with_max_ctx(&self, max_ctx: usize) -> io::Result<AnyMetalState> {
+        match self {
+            Self::Inkling2(m) => Ok(AnyMetalState::Inkling2(
+                m.new_state_with_max_ctx(max_ctx)?,
+            )),
+            Self::Llama(m) => Ok(AnyMetalState::Llama(
+                m.new_state_with_max_ctx(max_ctx)?,
+            )),
+            Self::Qwen35(m) => Ok(AnyMetalState::Qwen35(
+                m.new_state_with_max_ctx(max_ctx)?,
+            )),
+        }
+    }
+
+    pub fn prefill(
+        &self,
+        tokens: &[u32],
+        state: &mut AnyMetalState,
+    ) -> (Vec<f32>, MetalTokenStats) {
+        match (self, state) {
+            (Self::Inkling2(m), AnyMetalState::Inkling2(s)) => m.prefill(tokens, s),
+            (Self::Llama(m), AnyMetalState::Llama(s)) => m.prefill(tokens, s),
+            (Self::Qwen35(m), AnyMetalState::Qwen35(s)) => m.prefill(tokens, s),
+            _ => panic!("AnyMetalModel and AnyMetalState architecture mismatch"),
+        }
+    }
+
+    pub fn forward_token(
+        &self,
+        token_id: u32,
+        state: &mut AnyMetalState,
+        compute_logits: bool,
+    ) -> (Vec<f32>, MetalTokenStats) {
+        match (self, state) {
+            (Self::Inkling2(m), AnyMetalState::Inkling2(s)) => {
+                m.forward_token(token_id, s, compute_logits)
+            }
+            (Self::Llama(m), AnyMetalState::Llama(s)) => {
+                m.forward_token(token_id, s, compute_logits)
+            }
+            (Self::Qwen35(m), AnyMetalState::Qwen35(s)) => {
+                m.forward_token(token_id, s, compute_logits)
+            }
+            _ => panic!("AnyMetalModel and AnyMetalState architecture mismatch"),
+        }
+    }
+
+    pub fn forward_token_traced<F>(
+        &self,
+        token_id: u32,
+        state: &mut AnyMetalState,
+        compute_logits: bool,
+        on_node: F,
+    ) -> Vec<f32>
+    where
+        F: FnMut(&str, usize, &[f32]),
+    {
+        match (self, state) {
+            (Self::Inkling2(m), AnyMetalState::Inkling2(s)) => {
+                m.forward_token_traced(token_id, s, compute_logits, on_node)
+            }
+            (Self::Llama(m), AnyMetalState::Llama(s)) => {
+                m.forward_token_traced(token_id, s, compute_logits, on_node)
+            }
+            (Self::Qwen35(m), AnyMetalState::Qwen35(s)) => {
+                m.forward_token_traced(token_id, s, compute_logits, on_node)
+            }
+            _ => panic!("AnyMetalModel and AnyMetalState architecture mismatch"),
+        }
+    }
+}
 
 /// Peak unified memory bandwidth of the target Apple M2 MacBook Air (100 GB/s).
 pub const M2_PEAK_BW_GBS: f64 = 100.0;

@@ -208,6 +208,7 @@ When our first full forward pass disagreed with `llama.cpp`, guessing which of t
 | **Chat Fix** | `--chat` stopped right after `<|content_thinking|>` without ever printing the final `<|content_text|>` answer | `StopCriteria::default_for_tokenizer` included `<|end_message|>` (`200010`), which ends the *thinking* block before the model opens `<|content_text|>` | Removed `<|end_message|>` from default stop tokens (stop on `eos_token_id = 200006` `<|content_model_end_sampling|>`) -> full thinking + final answer streams cleanly |
 | **#1–#3 (App)** | Needed persistent multi-turn CLI, smaller KV footprint, and API serving without losing the ~7.3 s Metal page-wiring warmup | One-shot CLI paid cold wiring every run; F32 KV doubled RAM/BW; OpenAI clients expect JSON/SSE + `reasoning_content` | Added `--repl` + `ChatStreamFormatter` (`--hide-thinking`), F16 KV cache (`device half*`), and zero-dep `--serve` HTTP/SSE server (`src/server.rs`) with exact prefix KV reuse |
 | **#4 (Prefill)** | 64-token prefill sat at `3,034.58 ms` (`21.1 tok/s`); Attempt 4 (`simdgroup` MoE) & Attempt 5 (`t8` MoE + dynamic `n_tiles`) regressed badly | Inner-loop `simd_sum` hurt dense GEMM; runtime `tn < n_tiles` bound prevented Metal from unrolling `simdgroup_float8x8 acc[4]` (stack spill, 2.7× slowdown!); 8-token MoE spilled M2 registers | Compile-time-unrolled `simdgroup_half8x8` 16×64 GEMM (`730 -> 208.44 ms`, **3.50×**) + 4-token register-tiled grouped MoE + dual-row `Q2_0` -> **`1,375.08 ms` (`46.5 tok/s`, 2.21× speedup)**, **32/32 parity** |
+| **M6.5 (Qwen3.8)** | `Qwen3.8-27B-UD-IQ2_S` decoded at `3.41 tok/s` (`293 ms/tok`, `27.3 GB/s`): IQ dense matvecs were 2-row/32-lane (`24–43 GB/s`), `Q4_K` LM head sat at `35.5 GB/s`, and `qwen35_deltanet_f32` took `17.63 ms` (`17 GB/s`); 8-lane IQ initially regressed Inkling (`nb=9`) to `15.78 tok/s` | IQ dense matvecs reloaded `d`/`aux` 4–32× per block; `Q4_K` had divergent `get_scale_min_k4` byte loads; DeltaNet walked state rows serially (512-byte stride, 2 passes, 48 TGs); `nb=9` left 75% of 8-lane SIMDs idle on the 3rd iter | Added qwen35 `--profile` + `examples/matvec_bench.rs`; quad-row 8-lane-per-block IQ dense matvecs (`+17–89%`) while keeping 32-lane `_32` for MoE; 8-lane `uint4` branchless `Q4_K` (`35.5 -> 73.6 GB/s`, **2.05×**); coalesced 4-row/simd single-pass DeltaNet (`17.63 -> 2.26 ms`, **7.8×**); fused `ffn_gate+up+swiglu` + `alpha+beta` Q8_0 -> Qwen **`4.49 tok/s`** (`222 ms/tok`, `36.0 GB/s`, **+32%**), Inkling **`16.72 tok/s`** (`59.8 ms/tok`, `40.1 GB/s`), `cos = 0.999981` |
 
 ---
 
@@ -306,6 +307,7 @@ cargo run --release -- --backend metal --bench --profile --greedy -n 32 "The cap
 | **M6.2 (F16 + FP16 ALU)** | **`13.28 tok/s`** | `74.13 ms` | `74.87 ms` | `31.73 GB/s` (31.7%) | `cos = 1.000000`, **32/32** | Split 16-TG F16 router, F16 `loop_ctrl` (`226 -> 113 MB`), `half4`/`half2` 2× FP16 inner dots, quad-row `dot_row4_q2_0` |
 | **M6.3 (SIMD Top-8 + Quad-Row)** | **`15.78 tok/s`** | `62.47 ms` | `63.15 ms` | `37.61 GB/s` (37.6%) | `cos = 1.000000`, **32/32** | 32-lane SIMD router top-8, coalesced in-place `loop_ctrl_apply_f16`, ALU `ksign_7to8`, quad-row `Q8_0`/`Q6_K`/`IQ4_XS`/IQ Gate+Up, 8-lane `Q2_0` |
 | **M6.4 (Clean Wins)** | **`16.33 tok/s`** | `60.16 ms` | `60.93 ms` | `39.09 GB/s` (39.1%) | `cos = 1.000000`, **32/32** | Kept `float4` `rmsnorm`/`attn_res_mix`, quad-row `Q4_K`/`Q5_K`, register-only 8-lane `uint16` `moe_down_q2_0`; reverted regressive TG-SRAM & `packed_char4` |
+| **M6.5 (Qwen3.8 + Q4_K)** | Inkling **`16.72 tok/s`** / Qwen **`4.49 tok/s`** | `58.81 ms` / `221.74 ms` | `59.47 ms` / `222.19 ms` | `40.07` / `36.01 GB/s` | `cos = 0.999981`, **4/4** | 8-lane quad-row IQ dense matvecs (`_32` kept for MoE `nb=9`), branchless `uint4` `Q4_K` (`35.5 -> 73.6 GB/s`), coalesced single-pass DeltaNet (`17.63 -> 2.26 ms`), fused `gate+up+swiglu` + `alpha+beta` |
 
 #### What jumped us +70% in M6.1 (7.18 -> 12.47 tok/s)
 1. **The Apple GPU `constant` cache trap (`IqGrids`)**: In M6, we bound `IqGrids` (~32 KB, including the 16 KB `iq1s_grid[2048]`) in Metal's `constant` address space. On Apple Silicon, `constant` memory is optimized for **uniform** accesses where all 32 lanes read the *same* address — divergent per-lane codebook lookups serialize through the constant cache! Moving `IqGrids` to `device const` immediately stopped that serialization.
@@ -451,10 +453,108 @@ Every change followed the exact same discipline: **hypothesize -> implement -> `
 - **Second register-budget finding in Attempt 5**: Expanding scalar MoE from 4 tokens (`a0..a3`) to 8 tokens (`a0..a7` / `Float8`) hurt `Q2_0` (`316.13 -> 419.45 ms`) and `NVFP4` (`54.29 -> 73.55 ms`) because 8 simultaneous accumulators + dual-row weight unpacks exceeded Apple M2's fast register file and reduced occupancy. Restoring **Attempt 3** locked in our verified best: **46.5 tok/s** 64-tok prefill (**2.21×** over baseline) and **~16.6 tok/s** decode (~40.1 GB/s).
 - *Study topics*: **Compiler Loop Unrolling & Scalar Replacement of Aggregates (SROA)**, **GPU Register Spilling to Local Memory**, and **Metal Address Spaces (`thread`, `threadgroup`, `device`, `constant`)**.
 
-### 8.4 Quick Study Map (Topics Worth Reading Deeper)
+---
+
+## Stage 9: Generalizing from One Model to Any GGUF (`llama` / `qwen2` / `qwen3` / `mistral` / `phi3`)
+
+Once `inkling2_loop` worked end-to-end on CPU and Metal, the natural question was: *what does it take to run arbitrary standard GGUF models with the exact same CLI, REPL, and OpenAI server?*
+
+### 9.1 The Laptop Physics Budget (Why Model Size Alone Doesn't Predict Speed)
+- An Apple M2 (16 GB) has **~100 GB/s** unified memory bandwidth, 8–10 GPU cores, **3.6 TFLOP/s FP32**, and **7.2 TFLOP/s FP16**.
+- For single-token decode, the physical speed limit is:
+  $$\text{max tok/s} \approx \frac{\text{memory bandwidth}}{\text{bytes read per token}}$$
+- This explains why two **7.8 GB** GGUF files run at completely different speeds on the exact same laptop:
+  - **Inkling-2-Mini (MoE, 7.8 GB on disk)** only activates 8 of 128 experts per token → reads **~2.4 GB/token** → theoretical ceiling ~41 tok/s, achieved **16.72 tok/s**.
+  - **Qwen3.8-27B (Dense hybrid, 7.8 GB on disk)** touches every weight every token → reads **~8.0 GB/token** → theoretical ceiling ~12.5 tok/s, achieved **4.49 tok/s**.
+
+### 9.2 Unified Multi-Architecture Dispatch & 7 More GGML Formats
+- Added a clean enum dispatch layer in `src/model/mod.rs` (`ModelConfig`, `CpuModel`, `CpuState`) and `src/metal/mod.rs` (`AnyMetalModel`, `AnyMetalState`) so `--chat`, `--repl`, `--serve`, `--bench`, and `--check` automatically work across all supported architectures without duplicating CLI or server code.
+- Implemented standard RoPE + GQA + SwiGLU (`src/model/llama.rs`, `src/metal/llama.rs`, `kernels/llama.metal`) covering `llama`, `qwen2`, `qwen3` (with per-head Q/K RMSNorm), `mistral`, `smollm`, and `phi3`, including both **Normal** (interleaved pairs) and **NeoX** (split halves) RoPE.
+- Added 7 more GGML quantization formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `IQ4_NL`) across CPU dequant, Metal decode `matvec_*`, and Metal prefill `gemm_*` (bringing the total to 22 before Stage 10).
+- **Pure Rust → Metal (`objc2-metal`) & Runtime JIT Fallback**: The engine calls Metal directly from Rust via `objc2-metal` with zero C/C++ wrapper code. When `xcrun metal` is present at build time, `build.rs` precompiles `.metallib`; when it is unavailable (e.g., Command Line Tools without full Xcode), `src/metal/device.rs` transparently concatenates the `.metal` sources and compiles them at runtime via `newLibraryWithSource`.
+- **Large-File Split-Buffer Fallback**: `ZeroCopyWeights` wraps the entire `mmap` in one zero-copy `MTLBuffer` when `file_len <= device.maxBufferLength()`, and automatically falls back to 16 KB-aligned per-tensor `newBufferWithBytesNoCopy` slices if a GGUF exceeds the device's single-buffer limit. Embedding lookups track the raw file offset separately so CPU embedding reads still work in split mode.
+
+---
+
+## Stage 10: Hybrid SSM + Attention (`qwen35` / Qwen3.8-27B-UD-IQ2_S) + `IQ1_M` & `IQ3_S` (24 Formats)
+
+Running `Qwen3.8-27B-UD-IQ2_S.gguf` (7.8 GB, 851 tensors, 64 layers, `d = 5120`, `ffn = 17408`, `vocab = 248,320`) required two new quantization formats and a completely new hybrid architecture.
+
+### 10.1 Adding `IQ1_M` and `IQ3_S` (24 Dense Formats Total)
+- Inspected the GGUF header and found 10 of 12 formats were already supported; only **`IQ1_M`** (4 tensors, ~70 MB, type 29, 56 bytes / 256 weights) and **`IQ3_S`** (29 tensors, ~583–663 MB, type 21, 110 bytes / 256 weights) were missing.
+- Added `IQ3S_GRID: [u32; 512]` to `src/quant/grids.rs`, `src/metal/buffers.rs`, and `kernels/dequant.metal` (appended last in `IqGrids` so the byte layout stays 100% aligned between Rust and Metal).
+- **Real bit-layout trap caught early**: Both `IQ1_M` (`qh[16]`) and `IQ3_S` (`qh[8]`) index `qh` as **independent bytes (`uint8_t*`)**, *not* little-endian `u16`s! Treating `qh` as `u16` silently scrambled odd sub-blocks and per-group deltas (`±0.125` in `IQ1_M`). Cross-checking against GGML's C reference and writing exact bit-layout unit tests in `tests/quant_tests.rs` caught and locked both formats down.
+
+### 10.2 Why Hybrid Gated DeltaNet + Full Attention Fits 27B in 16 GB RAM
+- Out of 64 layers:
+  - **48 layers** are **Gated DeltaNet** linear-attention / SSM layers (`n_k_heads = 16`, `n_v_heads = 48`, `d_state = 128`, `conv_kernel = 4`). Their recurrent state is a **fixed 144 MB** (`48 × 48 × 128 × 128 × 4 B`) plus ~5.9 MB of `conv_state` — it **never grows with context length**.
+  - Only **16 layers** (`(l + 1) % 4 == 0`: layers `3, 7, ..., 63`) are **Gated Full-Attention** layers (`24` Q heads / `4` KV heads, `head_dim = 256`), needing only **~16 MB per 1,000 tokens** in F16 KV cache.
+
+### 10.3 Subtle `qwen35` Math & Metal Gotchas (Where Code Differs from Paper Intuition)
+1. **Interleaved per-head `[Q_h | gate_h]`**: `attn_q` outputs `12,288 = 24 × (256 + 256)`, packed **per head** (`[q_0, gate_0, q_1, gate_1, ...]`), not `[all Q | all gate]`.
+2. **Partial NeoX RoPE & MRoPE**: Only the first `64` of `256` head dimensions are rotated (`rope_freq_base = 1e7`). Because text tokens share identical `(T, H, W)` positions, MRoPE (`dimension_sections = [11, 11, 10, 0]`, 32 frequency pairs = 64 dims) reduces identically to partial NeoX RoPE.
+3. **V-head → K/Q-head broadcast is modulo (`h % n_k_heads`)**, *not* contiguous grouping `h / (n_v_heads / n_k_heads)` — verified directly from `llama.cpp`'s `ggml_gated_delta_net` (`iv1 % neq1`).
+4. **Already-negated `ssm_a` & large `ssm_dt.bias`**: GGUF `ssm_a` already stores `-exp(A_log)`, and `ssm_dt.bias` can be `~18`, so `softplus(alpha + dt_bias)` must use a numerically stable piecewise form (`x > 20 ? x : x < -20 ? exp(x) : ln(1 + exp(x))`).
+5. **L2-norm vs Gated RMSNorm**: Q and K use pure **L2 normalization** (`1 / max(sqrt(sum_sq), eps)`, no `/ head_dim`), while the DeltaNet output uses per-head **Gated RMSNorm** (`RMSNorm(y, ssm_norm) * SiLU(z)`).
+6. **Metal keyword & buffer-aliasing traps**: Naming a struct field `kernel` in `kernels/qwen35.metal` fails Metal shader compilation (`kernel` is a reserved keyword → renamed to `ksize`), and `conv1d` / `deltanet` require separate input/output scratch buffers so threads don't race on aliased writes. Also, resetting a `qwen35` state must **zero** `conv_state` and `ssm_state` explicitly (unlike KV caches indexed by `pos`).
+7. **First-run real-model verification**: On `Qwen3.8-27B-UD-IQ2_S.gguf` (`--backend metal --check -n 4 --ctx-size 64`), worst per-layer cosine was **0.999990**, logit cosine **1.000000**, greedy token parity **4/4**, and chunked prefill cosine **1.000000**.
+
+---
+
+## Stage 11 (M6.5): Tuning Metal Decode for Qwen3.8-27B (`3.41 → 4.49 tok/s`, +32%)
+
+First-run Qwen3.8-27B decoded at **3.41 tok/s** (`293.5 ms/tok`, **27.3 GB/s** — only 27% of M2's 100 GB/s peak, vs Inkling's 40%). Instead of guessing, we built measurement tools first and gated every single kernel change on numbers.
+
+### 11.1 Step 0: Measure Everything (`--profile` + `examples/matvec_bench.rs`)
+- Wired `MetalQwen35Model::profile_token` into `--profile` and wrote `examples/matvec_bench.rs` to benchmark every matvec format at Qwen shapes (`5120×17408`, `17408×5120`, `5120×10240`) plus 48 layers of `qwen35_deltanet_f32`.
+- **Two huge discoveries from the baseline profile (`292.70 ms` total):**
+  1. **98.3% of decode time was in just two places**: dense matvecs (`270.18 ms`, 92.3%) and `05_deltanet_state` (`17.63 ms`, 6.0%). All norms, residual adds, conv1d, splits, L2 norms, full attention core, and SwiGLU combined were only **2.95 ms (1.0%)**.
+  2. **IQ matvecs were ALU / load-issue bound, not DRAM bound**: On `matvec_bench`, `Q8_0` hit **93 GB/s** (proving DRAM wasn't the bottleneck), while every IQ format took **~0.7–1.0 ms per 89M weights regardless of byte size** (`IQ1_S`: 17 MB in 0.72 ms = 24 GB/s; `IQ2_XXS`: 23 MB in 0.81 ms = 28 GB/s). Meanwhile, `Q4_K` (`output.weight` LM head, 715 MB) sat at **35.5 GB/s** — half the speed of `Q6_K` (`68.8 GB/s`)!
+
+### 11.2 The Four Wins (and Two Rejected Experiments)
+
+| Stage (1 warm Qwen3.8 decode token) | Before (`gpu_ms`) | After (`gpu_ms`) | Speedup | What Changed |
+|---|---:|---:|---:|---|
+| `11_ffn_gate_up` + `12_ffn_swiglu` | `119.55 ms` | **`95.90 ms`** | **1.25×** | 8-lane quad-row IQ + fused `matvec_gu_swiglu_*` (59/64 layers) |
+| `13_ffn_down` | `59.22 ms` | **`48.63 ms`** | **1.22×** | 8-lane quad-row IQ (`IQ2_XXS`, `IQ3_XXS`, `IQ2_S`, `IQ1_S`, `IQ3_S`, ...) |
+| `02_delta_proj_qkv_z` | `39.49 ms` | **`33.49 ms`** | **1.18×** | 8-lane quad-row IQ |
+| `14_lm_head` (`Q4_K`, 715 MB) | `19.95 ms` | **`9.72 ms`** | **2.05×** | 8-lane `uint4` + branchless `uint32_t` `sc32` (`35.5 → 73.6 GB/s`) |
+| `05_deltanet_state` (48 layers, 151 MB) | `17.63 ms` | **`2.26 ms`** | **7.80×** | Coalesced 4-row/simd single-pass `float4` kernel (`17 → 133 GB/s`) |
+| `03_delta_proj_ab` (`Q8_0`, 48 rows × 2) | `1.94 ms` | **`0.86 ms`** | **2.26×** | Fused `qwen35_alpha_beta_q8_0` (24 TGs instead of 3+3) |
+| **TOTAL (warm decode)** | **`292.70 ms`** (`3.41 tok/s`) | **`222.13 ms`** (`4.49 tok/s`) | **1.32×** | **27.3 → 36.0 GB/s**, `cos = 0.999981`, **4/4** greedy parity |
+
+1. **8-Lanes-Per-Block Quad-Row IQ Matvecs (`+17%` to `+89%` per format)**:
+   - Previously, 32 lanes shared 1 block (each lane processed 8 weights, reloading `d` 32× and `aux` 4× per block).
+   - Switching to **8 lanes per block** (`ib32 = lane & 7`, `for (b = lane >> 3; b < nb; b += 4)`), each lane owns a full 32-weight `ib32`, loads `d`, `qs`, and `aux` **once** via `uint32_t`, accumulates 4 groups in `half`, and multiplies by `db` once.
+   - `matvec_bench` gains: `IQ2_XXS` `28.4 → 37.3 GB/s`, `IQ2_XS` `30.8 → 41.4 GB/s`, `IQ2_S` `35.8 → 45.1 GB/s`, `IQ3_XXS` `37.8 → 47.3 GB/s`, `IQ3_S` `43.3 → 50.5 GB/s`, `IQ1_S` `24.2 → 33.1 GB/s`, `IQ1_M` `18.6 → 35.2 GB/s` (**+89%**).
+   - **Experiments tested and REJECTED on `matvec_bench`**:
+     - Copying the 2 KB `iq2xxs_grid` into `threadgroup` SRAM (`645.7 vs 632.5 µs` — slower; M2 L1 already keeps small grids resident).
+     - Bitwise `ushort4` sign-OR instead of `select(xh, -xh, ...)` (`738.1 vs 632.5 µs` — slower; M2 has native `select` with a free `-xh` negate modifier).
+2. **Doubling `Q4_K` (`35.5 → 73.6 GB/s`, 2.05×)**:
+   - `dot_blk_q4_k` had a divergent `if (j < 4)` branch and byte-by-byte scale loads inside the inner loop. Replacing it with 8-lanes-per-block aligned `uint4` loads (128-bit coalesced load for 32 weights!) + branchless `select` over three `uint32_t` scale words cut `14_lm_head` in half (`19.95 → 9.72 ms`).
+3. **Coalesced Single-Pass DeltaNet (`17.63 → 2.26 ms`, 7.8×)**:
+   - The original kernel assigned 1 thread per state row `j` and walked `i = 0..127` serially — a **512-byte uncoalesced stride** across lanes, 2 full read-write passes over 151 MB of state, and only 48 threadgroups.
+   - Because row `j`'s update depends only on row `j` and shared `(q, k, v, decay, beta)`, rewriting it as **4 rows per simdgroup** (`16 rows/TG` = 384 TGs), with each lane holding 4 contiguous columns (`float4`) in registers across the entire `t_len` loop and **zero threadgroup barriers**, turned 2 uncoalesced passes into **1 coalesced `float4` read + 1 write** (`17.63 → 2.26 ms` in decode; 64× less state traffic in prefill!).
+4. **Profile-Guided Fusions (and What We Skipped)**:
+   - Fused `ffn_gate + ffn_up + SwiGLU` (`matvec_gu_swiglu_*`) on the 59/64 layers where `ffn_gate.ty == ffn_up.ty`, and fused `ssm_alpha + ssm_beta` (`qwen35_alpha_beta_q8_0`, 24 TGs instead of 3+3).
+   - Deliberately skipped fusing `01_norms_res` (`1.14 ms`) and `04_delta_conv_split_l2` (`0.69 ms`) because the profile proved they were <1% of total runtime.
+5. **The Cross-Model Regression Catch (`nb = 9` on Inkling-2 MoE)**:
+   - Re-benchmarking Inkling-2 after Phase 4 caught a **2.76 ms regression** (`16.46 → 15.78 tok/s`)!
+   - **Root cause**: Inkling's MoE has `d_model = 2304` (`nb = 9` blocks — *not* a multiple of 4). In the 8-lane loop (`b += 4`), `b = 8` ran on only 1 of 4 lane groups, leaving **75% of the SIMD idle** for a third of the kernel!
+   - **Fix**: Kept 32-lane `_32` variants (`dot_row4_iq*_32`) for `moe_gate_up_*` while dense `matvec_*` uses the 8-lane path. Inkling immediately jumped to **16.72 tok/s** (`59.8 ms/tok`, **40.07 GB/s** — *faster* than its 16.46 tok/s baseline thanks to the 2× faster `Q4_K` kernel!), while Qwen3.8 stayed at **4.49 tok/s** (`222.6 ms/tok`, **36.01 GB/s**).
+
+### 11.3 Cold vs. Warm TTFT (Important Reality Check for Local LLM Benchmarks)
+- On a fresh process, macOS Metal pays a **one-time ~7–10 s wall-clock cost** on the first GPU `commit()` (runtime shader JIT + wiring 7.8 GB of `mmap` pages into GPU page tables).
+- Always report **both** cold wall-clock TTFT and warm GPU-only prefill time:
+  - **Inkling-2-Mini (25-tok prompt)**: `~7.9 s` cold wall vs **`0.70 s` GPU prefill** (`35.6 tok/s`), **`16.72 tok/s`** decode.
+  - **Qwen3.8-27B (26-tok prompt)**: `~10.5 s` cold wall vs **`2.54 s` GPU prefill** (`10.2 tok/s`), **`4.49 tok/s`** decode.
+
+---
+
+## Quick Study Map (Topics Worth Reading Deeper)
 If you want to go deeper into any of the foundations we used above, these are the exact search terms / textbook topics:
-1. **Unified Memory & Zero-Copy I/O**: POSIX `mmap`, macOS 16 KB VM pages, Metal `MTLResourceStorageModeShared` & `newBufferWithBytesNoCopy`.
-2. **Quantization & Vector Quantization**: Block quantization (`Q8_0`, `Q4_K`), E8 / lattice vector quantization (`IQ1_S`, `IQ2_XXS`), and why `Q8_K` integer dot products (`vdotq_s32` / NEON) beat `f32` dequantization on CPUs.
-3. **GPU Architecture & Memory Hierarchy**: SIMD groups / warps (32 lanes on Apple Silicon), `simd_sum` / `simd_shuffle_xor` / `simd_prefix_exclusive_sum`, coalesced memory access, shared-memory bank conflicts, and the Roofline Model.
+1. **Unified Memory & Zero-Copy I/O**: POSIX `mmap`, macOS 16 KB VM pages, Metal `MTLResourceStorageModeShared` & `newBufferWithBytesNoCopy`, cold page wiring vs warm GPU time.
+2. **Quantization & Vector Quantization**: Block quantization (`Q8_0`, `Q4_K`), E8 / lattice vector quantization (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ3_S`), and why `Q8_K` integer dot products (`vdotq_s32` / NEON) beat `f32` dequantization on CPUs.
+3. **GPU Architecture & Memory Hierarchy**: SIMD groups / warps (32 lanes on Apple Silicon), `simd_sum` / `simd_shuffle_xor` / `simd_prefix_exclusive_sum`, coalesced memory access, shared-memory bank conflicts, lane-to-block mapping (`nb % 4` tail idle time), and the Roofline Model.
 4. **GPU Matrix Kernels & Compiler Behavior**: Tiled GEMM, Apple `simdgroup_matrix` MMA, register tiling, occupancy vs. register pressure, and why dynamic indexing of register arrays causes stack spills.
-5. **Transformer Inference Systems**: Online Softmax (FlashAttention algorithm), Sliding-Window Ring KV Caches, F16 KV Cache quantization, Prefix KV Caching, and Server-Sent Events (SSE).
+5. **Modern LLM Architectures & Inference Systems**: Online Softmax (FlashAttention), Sliding-Window Ring KV Caches, F16 KV Cache quantization, Prefix KV Caching, Gated DeltaNet / Linear-Attention SSMs (fixed-size recurrent state), Partial NeoX / MRoPE, and Server-Sent Events (SSE).

@@ -12,7 +12,7 @@
 
 use super::fp4::{f16_to_f32, read_le_u16, read_le_u32};
 use super::grids::{
-    IQ1S_DELTA, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID, KMASK_IQ2XS,
+    IQ1S_DELTA, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS,
     KSIGNS_IQ2XS, KVALUES_IQ4NL,
 };
 
@@ -202,6 +202,24 @@ pub fn dequantize_iq1_s(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Dequantizes `IQ4_NL` (18 bytes per 32 weights, 4.5 bpw).
+/// Non-linear 4-bit quantization using the 16-entry `KVALUES_IQ4NL` codebook.
+pub fn dequantize_iq4_nl(src: &[u8], dst: &mut [f32]) {
+    let n = dst.len();
+    assert_eq!(n % 32, 0, "IQ4_NL requires row length divisible by 32");
+
+    for b in 0..(n / 32) {
+        let blk = &src[b * 18..(b + 1) * 18];
+        let d = f16_to_f32(read_le_u16(blk, 0));
+        let qs = &blk[2..18];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            out[j] = KVALUES_IQ4NL[(qs[j] & 0x0f) as usize] as f32 * d;
+            out[j + 16] = KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32 * d;
+        }
+    }
+}
+
 /// Dequantizes `IQ3_XXS` (98 bytes per 256 weights, 3.0625 bpw).
 /// Used by 3 `attn_q` tensors in `Inkling-2-Mini-UD-IQ1_S.gguf`.
 ///
@@ -231,6 +249,106 @@ pub fn dequantize_iq3_xxs(src: &[u8], dst: &mut [f32]) {
                 let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
                 let g1 = IQ3XXS_GRID[qs[2 * l] as usize].to_le_bytes();
                 let g2 = IQ3XXS_GRID[qs[2 * l + 1] as usize].to_le_bytes();
+                let out = &mut out_blk[ib32 * 32 + l * 8..ib32 * 32 + (l + 1) * 8];
+                for j in 0..4 {
+                    let s1 = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                    let s2 = if (signs & KMASK_IQ2XS[j + 4]) != 0 { -1.0 } else { 1.0 };
+                    out[j] = db * g1[j] as f32 * s1;
+                    out[j + 4] = db * g2[j] as f32 * s2;
+                }
+            }
+        }
+    }
+}
+
+/// Dequantizes `IQ1_M` (56 bytes per 256 weights). There is no leading f16: the block
+/// scale is rebuilt from the top nibble of four `u16` scale words. Magnitudes reuse
+/// the signed `IQ1S_GRID`, and the delta is ±0.125.
+///
+/// Layout: `qs[32]`, `qh[16]` (8 × u16), `scales[8]` (4 × u16).
+pub fn dequantize_iq1_m(src: &[u8], dst: &mut [f32]) {
+    let n = dst.len();
+    assert_eq!(n % 256, 0, "IQ1_M requires row length divisible by 256");
+
+    for b in 0..(n / 256) {
+        let blk = &src[b * 56..(b + 1) * 56];
+        let qs_all = &blk[0..32];
+        let qh_bytes = &blk[32..48];
+        let sc = [
+            read_le_u16(blk, 48),
+            read_le_u16(blk, 50),
+            read_le_u16(blk, 52),
+            read_le_u16(blk, 54),
+        ];
+        let scale_bits = (sc[0] >> 12)
+            | ((sc[1] >> 8) & 0x00f0)
+            | ((sc[2] >> 4) & 0x0f00)
+            | (sc[3] & 0xf000);
+        let d = f16_to_f32(scale_bits);
+        let out_blk = &mut dst[b * 256..(b + 1) * 256];
+
+        for ib in 0..8 {
+            let qh0 = qh_bytes[ib * 2];
+            let qh1 = qh_bytes[ib * 2 + 1];
+            let word = sc[ib / 2];
+            let shift = 6 * (ib % 2);
+            let dl0 = d * (2 * ((word >> shift) & 7) + 1) as f32;
+            let dl1 = d * (2 * ((word >> (shift + 3)) & 7) + 1) as f32;
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            let idx = [
+                qs[0] as usize | (((qh0 as usize) << 8) & 0x700),
+                qs[1] as usize | (((qh0 as usize) << 4) & 0x700),
+                qs[2] as usize | (((qh1 as usize) << 8) & 0x700),
+                qs[3] as usize | (((qh1 as usize) << 4) & 0x700),
+            ];
+            let delta = [
+                if qh0 & 0x08 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if qh0 & 0x80 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if qh1 & 0x08 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if qh1 & 0x80 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+            ];
+            for l in 0..4 {
+                let grid_bytes = IQ1S_GRID[idx[l]].to_le_bytes();
+                let dl = if l < 2 { dl0 } else { dl1 };
+                let out = &mut out_blk[ib * 32 + l * 8..ib * 32 + (l + 1) * 8];
+                for j in 0..8 {
+                    out[j] = dl * ((grid_bytes[j] as i8) as f32 + delta[l]);
+                }
+            }
+        }
+    }
+}
+
+/// Dequantizes `IQ3_S` (110 bytes per 256 weights).
+///
+/// Layout: `d` (f16) + `qs[64]` + `qh[8]` (4 × u16) + `signs[32]` + `scales[4]`.
+/// A scale nibble `s` becomes `d * (1 + 2s)`. Signs use `KMASK_IQ2XS`.
+pub fn dequantize_iq3_s(src: &[u8], dst: &mut [f32]) {
+    let n = dst.len();
+    assert_eq!(n % 256, 0, "IQ3_S requires row length divisible by 256");
+
+    for b in 0..(n / 256) {
+        let blk = &src[b * 110..(b + 1) * 110];
+        let d = f16_to_f32(read_le_u16(blk, 0));
+        let qs_all = &blk[2..66];
+        let qh_bytes = &blk[66..74];
+        let signs_all = &blk[74..106];
+        let scales = &blk[106..110];
+        let out_blk = &mut dst[b * 256..(b + 1) * 256];
+
+        for ib32 in 0..8 {
+            let sc = scales[ib32 / 2];
+            let nibble = if ib32 % 2 == 0 { sc & 0x0f } else { sc >> 4 };
+            let db = d * (1 + 2 * nibble as u32) as f32;
+            let qh = qh_bytes[ib32] as usize;
+            let qs = &qs_all[ib32 * 8..ib32 * 8 + 8];
+
+            for l in 0..4 {
+                let signs = signs_all[ib32 * 4 + l];
+                let idx1 = qs[2 * l] as usize | ((qh << (8 - 2 * l)) & 256);
+                let idx2 = qs[2 * l + 1] as usize | ((qh << (7 - 2 * l)) & 256);
+                let g1 = IQ3S_GRID[idx1].to_le_bytes();
+                let g2 = IQ3S_GRID[idx2].to_le_bytes();
                 let out = &mut out_blk[ib32 * 32 + l * 8..ib32 * 32 + (l + 1) * 8];
                 for j in 0..4 {
                     let s1 = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };

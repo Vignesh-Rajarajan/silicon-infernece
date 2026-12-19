@@ -587,6 +587,63 @@ inline half4 dequant4_iq2_s(device const uchar* row, uint k0, uint t8, device co
     return select(m, -m, (uchar4(signs) & sm) != uchar4(0u)) * dl;
 }
 
+inline half4 dequant4_iq3_s(device const uchar* row, uint k0, uint t8, device const IqGrids& grids) {
+    device const uchar* blk = row + (k0 >> 8) * 110u;
+    uint ib32 = (k0 & 255u) >> 5;
+    uint l = t8 >> 1;
+    uint hi4 = t8 & 1u;
+    float d = load_f16_aligned(blk);
+    uchar sc = blk[106u + (ib32 >> 1)];
+    half db = half(d * float(1u + 2u * (((ib32 & 1u) == 0u) ? (sc & 0x0fu) : (sc >> 4))));
+    uchar qh = blk[66u + ib32];
+    uchar qs = blk[2u + ib32 * 8u + 2u * l + hi4];
+    uint shift = (hi4 == 0u) ? (8u - 2u * l) : (7u - 2u * l);
+    uint32_t g = grids.iq3s_grid[uint(qs) | ((uint(qh) << shift) & 256u)];
+    half4 m = half4(as_type<uchar4>(g));
+    uint8_t signs = blk[74u + ib32 * 4u + l];
+    uchar4 sm = (hi4 == 0u) ? uchar4(0x01u, 0x02u, 0x04u, 0x08u) : uchar4(0x10u, 0x20u, 0x40u, 0x80u);
+    return select(m, -m, (uchar4(signs) & sm) != uchar4(0u)) * db;
+}
+
+inline half4 dequant4_iq1_m(device const uchar* row, uint k0, uint t8, device const IqGrids& grids) {
+    device const uchar* blk = row + (k0 >> 8) * 56u;
+    uint ib = (k0 & 255u) >> 5;
+    uint l = t8 >> 1;
+    uint hi4 = t8 & 1u;
+    uint16_t sc0 = load_u16_aligned(blk + 48u);
+    uint16_t sc1 = load_u16_aligned(blk + 50u);
+    uint16_t sc2 = load_u16_aligned(blk + 52u);
+    uint16_t sc3 = load_u16_aligned(blk + 54u);
+    uint16_t bits = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) | ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u);
+    float d = float(as_type<half>(bits));
+    uchar qh0 = blk[32u + ib * 2u];
+    uchar qh1 = blk[33u + ib * 2u];
+    uint16_t sc = load_u16_aligned(blk + 48u + (ib >> 1) * 2u);
+    uint sh = 6u * (ib & 1u);
+    uint sbits = (l < 2u) ? ((uint(sc) >> sh) & 7u) : ((uint(sc) >> (sh + 3u)) & 7u);
+    half dl = half(d * float(2u * sbits + 1u));
+    uchar qs = blk[ib * 4u + l];
+    uint idx;
+    half delta;
+    if (l == 0u) {
+        idx = uint(qs) | ((uint(qh0) << 8) & 0x700u);
+        delta = (qh0 & 0x08u) ? -0.125h : 0.125h;
+    } else if (l == 1u) {
+        idx = uint(qs) | ((uint(qh0) << 4) & 0x700u);
+        delta = (qh0 & 0x80u) ? -0.125h : 0.125h;
+    } else if (l == 2u) {
+        idx = uint(qs) | ((uint(qh1) << 8) & 0x700u);
+        delta = (qh1 & 0x08u) ? -0.125h : 0.125h;
+    } else {
+        idx = uint(qs) | ((uint(qh1) << 4) & 0x700u);
+        delta = (qh1 & 0x80u) ? -0.125h : 0.125h;
+    }
+    uint64_t g64 = grids.iq1s_grid[idx];
+    uint32_t g32 = (hi4 == 0u) ? uint32_t(g64) : uint32_t(g64 >> 32);
+    half4 gv = half4(as_type<char4>(g32));
+    return (gv + half4(delta)) * dl;
+}
+
 inline half4 dequant4_iq1_s(device const uchar* row, uint k0, uint t8, device const IqGrids& grids) {
     device const uchar* blk = row + (k0 >> 8) * 50u;
     uint ib = (k0 & 255u) >> 5;
@@ -679,21 +736,160 @@ kernel void NAME( \
     } \
 }
 
+inline half4 dequant4_q4_0(device const uchar* row, uint k0, uint t8) {
+    device const uchar* blk = row + (k0 >> 5) * 18u;
+    float d = load_f16_aligned(blk);
+    uint j0 = (t8 & 3u) << 2;
+    device const uchar* q = blk + 2u + j0;
+    if (t8 < 4u) {
+        return half4(float4(int4(q[0] & 0x0fu, q[1] & 0x0fu, q[2] & 0x0fu, q[3] & 0x0fu) - int4(8)) * d);
+    } else {
+        return half4(float4(int4(q[0] >> 4, q[1] >> 4, q[2] >> 4, q[3] >> 4) - int4(8)) * d);
+    }
+}
+
+inline half4 dequant4_q4_1(device const uchar* row, uint k0, uint t8) {
+    device const uchar* blk = row + (k0 >> 5) * 20u;
+    float d = load_f16_aligned(blk);
+    float m = load_f16_aligned(blk + 2u);
+    uint j0 = (t8 & 3u) << 2;
+    device const uchar* q = blk + 4u + j0;
+    if (t8 < 4u) {
+        return half4(fma(float4(q[0] & 0x0fu, q[1] & 0x0fu, q[2] & 0x0fu, q[3] & 0x0fu), d, m));
+    } else {
+        return half4(fma(float4(q[0] >> 4, q[1] >> 4, q[2] >> 4, q[3] >> 4), d, m));
+    }
+}
+
+inline half4 dequant4_q5_0(device const uchar* row, uint k0, uint t8) {
+    device const uchar* blk = row + (k0 >> 5) * 22u;
+    float d = load_f16_aligned(blk);
+    uint qh = load_u32_2aligned(blk + 2u);
+    uint j0 = (t8 & 3u) << 2;
+    device const uchar* q = blk + 6u + j0;
+    uint bit_base = (t8 < 4u) ? j0 : (16u + j0);
+    uint4 nib = (t8 < 4u)
+        ? uint4(q[0] & 0x0fu, q[1] & 0x0fu, q[2] & 0x0fu, q[3] & 0x0fu)
+        : uint4(q[0] >> 4,    q[1] >> 4,    q[2] >> 4,    q[3] >> 4);
+    uint4 hb = uint4(
+        ((qh >> (bit_base + 0u)) & 1u) << 4,
+        ((qh >> (bit_base + 1u)) & 1u) << 4,
+        ((qh >> (bit_base + 2u)) & 1u) << 4,
+        ((qh >> (bit_base + 3u)) & 1u) << 4
+    );
+    return half4(float4(int4(nib | hb) - int4(16)) * d);
+}
+
+inline half4 dequant4_q5_1(device const uchar* row, uint k0, uint t8) {
+    device const uchar* blk = row + (k0 >> 5) * 24u;
+    float d = load_f16_aligned(blk);
+    float m = load_f16_aligned(blk + 2u);
+    uint qh = load_u32_2aligned(blk + 4u);
+    uint j0 = (t8 & 3u) << 2;
+    device const uchar* q = blk + 8u + j0;
+    uint bit_base = (t8 < 4u) ? j0 : (16u + j0);
+    uint4 nib = (t8 < 4u)
+        ? uint4(q[0] & 0x0fu, q[1] & 0x0fu, q[2] & 0x0fu, q[3] & 0x0fu)
+        : uint4(q[0] >> 4,    q[1] >> 4,    q[2] >> 4,    q[3] >> 4);
+    uint4 hb = uint4(
+        ((qh >> (bit_base + 0u)) & 1u) << 4,
+        ((qh >> (bit_base + 1u)) & 1u) << 4,
+        ((qh >> (bit_base + 2u)) & 1u) << 4,
+        ((qh >> (bit_base + 3u)) & 1u) << 4
+    );
+    return half4(fma(float4(nib | hb), d, m));
+}
+
+inline half4 dequant4_iq4_nl(device const uchar* row, uint k0, uint t8, device const IqGrids& grids) {
+    device const uchar* blk = row + (k0 >> 5) * 18u;
+    half d = half(load_f16_aligned(blk));
+    uint j0 = (t8 & 3u) << 2;
+    device const uchar* q = blk + 2u + j0;
+    if (t8 < 4u) {
+        return half4(
+            grids.kvalues_iq4nl[q[0] & 0x0fu],
+            grids.kvalues_iq4nl[q[1] & 0x0fu],
+            grids.kvalues_iq4nl[q[2] & 0x0fu],
+            grids.kvalues_iq4nl[q[3] & 0x0fu]
+        ) * d;
+    } else {
+        return half4(
+            grids.kvalues_iq4nl[q[0] >> 4],
+            grids.kvalues_iq4nl[q[1] >> 4],
+            grids.kvalues_iq4nl[q[2] >> 4],
+            grids.kvalues_iq4nl[q[3] >> 4]
+        ) * d;
+    }
+}
+
+inline half4 dequant4_q2_k(device const uchar* row, uint k0, uint t8) {
+    device const uchar* blk = row + (k0 >> 8) * 84u;
+    uint sub32 = (k0 & 255u) >> 5;
+    uint half_idx = sub32 >> 2;
+    uint chunk = sub32 & 3u;
+    uint shift = chunk * 2u;
+    uint hi16 = t8 >> 2;
+    uint sub16 = sub32 * 2u + hi16;
+    uint l0 = (t8 & 3u) << 2;
+    uchar sc = blk[sub16];
+    float dl = load_f16_aligned(blk + 80u) * float(sc & 0x0fu);
+    float ml = load_f16_aligned(blk + 82u) * float(sc >> 4);
+    device const uchar* q = blk + 16u + half_idx * 32u + hi16 * 16u + l0;
+    float4 qv = float4(
+        (q[0] >> shift) & 3u,
+        (q[1] >> shift) & 3u,
+        (q[2] >> shift) & 3u,
+        (q[3] >> shift) & 3u
+    );
+    return half4(fma(qv, dl, -ml));
+}
+
+inline half4 dequant4_q3_k(device const uchar* row, uint k0, uint t8) {
+    device const uchar* blk = row + (k0 >> 8) * 110u;
+    uint sub32 = (k0 & 255u) >> 5;
+    uint half_idx = sub32 >> 2;
+    uint chunk = sub32 & 3u;
+    uint shift = chunk * 2u;
+    uint hi16 = t8 >> 2;
+    uint sub16 = sub32 * 2u + hi16;
+    uint l0 = (t8 & 3u) << 2;
+    uchar hm_bit = uchar(1u << sub32);
+    float dl = load_f16_aligned(blk + 108u) * float(q3_k_scale_at(blk + 96u, sub16));
+    device const uchar* hm = blk + hi16 * 16u + l0;
+    device const uchar* q = blk + 32u + half_idx * 32u + hi16 * 16u + l0;
+    int4 qv = int4(
+        int((q[0] >> shift) & 3u) - ((hm[0] & hm_bit) ? 0 : 4),
+        int((q[1] >> shift) & 3u) - ((hm[1] & hm_bit) ? 0 : 4),
+        int((q[2] >> shift) & 3u) - ((hm[2] & hm_bit) ? 0 : 4),
+        int((q[3] >> shift) & 3u) - ((hm[3] & hm_bit) ? 0 : 4)
+    );
+    return half4(float4(qv) * dl);
+}
+
 DEFINE_GEMM_SM_KERNEL(gemm_f32,     dequant4_f32(w_row, k0, wt))
 DEFINE_GEMM_SM_KERNEL(gemm_f16,     dequant4_f16(w_row, k0, wt))
 DEFINE_GEMM_SM_KERNEL(gemm_bf16,    dequant4_bf16(w_row, k0, wt))
+DEFINE_GEMM_SM_KERNEL(gemm_q4_0,    dequant4_q4_0(w_row, k0, wt))
+DEFINE_GEMM_SM_KERNEL(gemm_q4_1,    dequant4_q4_1(w_row, k0, wt))
+DEFINE_GEMM_SM_KERNEL(gemm_q5_0,    dequant4_q5_0(w_row, k0, wt))
+DEFINE_GEMM_SM_KERNEL(gemm_q5_1,    dequant4_q5_1(w_row, k0, wt))
 DEFINE_GEMM_SM_KERNEL(gemm_q8_0,    dequant4_q8_0(w_row, k0, wt))
 DEFINE_GEMM_SM_KERNEL(gemm_q2_0,    dequant4_q2_0(w_row, k0, wt))
 DEFINE_GEMM_SM_KERNEL(gemm_nvfp4,   dequant4_nvfp4(w_row, k0, wt, grids))
+DEFINE_GEMM_SM_KERNEL(gemm_q2_k,    dequant4_q2_k(w_row, k0, wt))
+DEFINE_GEMM_SM_KERNEL(gemm_q3_k,    dequant4_q3_k(w_row, k0, wt))
 DEFINE_GEMM_SM_KERNEL(gemm_q4_k,    dequant4_q4_k(w_row, k0, wt))
 DEFINE_GEMM_SM_KERNEL(gemm_q5_k,    dequant4_q5_k(w_row, k0, wt))
 DEFINE_GEMM_SM_KERNEL(gemm_q6_k,    dequant4_q6_k(w_row, k0, wt))
+DEFINE_GEMM_SM_KERNEL(gemm_iq4_nl,  dequant4_iq4_nl(w_row, k0, wt, grids))
 DEFINE_GEMM_SM_KERNEL(gemm_iq4_xs,  dequant4_iq4_xs(w_row, k0, wt, grids))
 DEFINE_GEMM_SM_KERNEL(gemm_iq3_xxs, dequant4_iq3_xxs(w_row, k0, wt, grids))
 DEFINE_GEMM_SM_KERNEL(gemm_iq2_xxs, dequant4_iq2_xxs(w_row, k0, wt, grids))
 DEFINE_GEMM_SM_KERNEL(gemm_iq2_xs,  dequant4_iq2_xs(w_row, k0, wt, grids))
 DEFINE_GEMM_SM_KERNEL(gemm_iq2_s,   dequant4_iq2_s(w_row, k0, wt, grids))
 DEFINE_GEMM_SM_KERNEL(gemm_iq1_s,   dequant4_iq1_s(w_row, k0, wt, grids))
+DEFINE_GEMM_SM_KERNEL(gemm_iq1_m,   dequant4_iq1_m(w_row, k0, wt, grids))
+DEFINE_GEMM_SM_KERNEL(gemm_iq3_s,   dequant4_iq3_s(w_row, k0, wt, grids))
 
 
 

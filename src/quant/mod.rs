@@ -17,20 +17,27 @@ use rayon::prelude::*;
 
 use crate::gguf::GgmlType;
 
-/// Returns `(elements_per_block, bytes_per_block)` for every quantization format used by
-/// `Inkling-2-Mini-UD-IQ1_S.gguf`.
+/// Returns `(elements_per_block, bytes_per_block)` for every supported GGML quantization format.
 pub fn block_layout(ty: GgmlType) -> Option<(usize, usize)> {
     match ty {
         GgmlType::F32 => Some((1, 4)),
         GgmlType::F16 | GgmlType::BF16 => Some((1, 2)),
+        GgmlType::Q4_0 | GgmlType::IQ4NL => Some((32, 18)),
+        GgmlType::Q4_1 => Some((32, 20)),
+        GgmlType::Q5_0 => Some((32, 22)),
+        GgmlType::Q5_1 => Some((32, 24)),
         GgmlType::Q8_0 => Some((32, 34)),
         GgmlType::Q2_0 => Some((64, 18)),
         GgmlType::NVFP4 => Some((64, 36)),
+        GgmlType::Q2K => Some((256, 84)),
+        GgmlType::Q3K => Some((256, 110)),
         GgmlType::Q4K => Some((256, 144)),
         GgmlType::Q5K => Some((256, 176)),
         GgmlType::Q6K => Some((256, 210)),
         GgmlType::IQ4XS => Some((256, 136)),
         GgmlType::IQ3XXS => Some((256, 98)),
+        GgmlType::IQ3S => Some((256, 110)),
+        GgmlType::IQ1M => Some((256, 56)),
         GgmlType::IQ2XXS => Some((256, 66)),
         GgmlType::IQ2XS => Some((256, 74)),
         GgmlType::IQ2S => Some((256, 82)),
@@ -46,13 +53,22 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
         GgmlType::F16 => fp4::dequantize_f16(src, dst),
         GgmlType::BF16 => fp4::dequantize_bf16(src, dst),
         GgmlType::NVFP4 => fp4::dequantize_nvfp4(src, dst),
+        GgmlType::Q4_0 => k_quants::dequantize_q4_0(src, dst),
+        GgmlType::Q4_1 => k_quants::dequantize_q4_1(src, dst),
+        GgmlType::Q5_0 => k_quants::dequantize_q5_0(src, dst),
+        GgmlType::Q5_1 => k_quants::dequantize_q5_1(src, dst),
         GgmlType::Q8_0 => k_quants::dequantize_q8_0(src, dst),
         GgmlType::Q2_0 => k_quants::dequantize_q2_0(src, dst),
+        GgmlType::Q2K => k_quants::dequantize_q2_k(src, dst),
+        GgmlType::Q3K => k_quants::dequantize_q3_k(src, dst),
         GgmlType::Q4K => k_quants::dequantize_q4_k(src, dst),
         GgmlType::Q5K => k_quants::dequantize_q5_k(src, dst),
         GgmlType::Q6K => k_quants::dequantize_q6_k(src, dst),
+        GgmlType::IQ4NL => iq_quants::dequantize_iq4_nl(src, dst),
         GgmlType::IQ4XS => iq_quants::dequantize_iq4_xs(src, dst),
         GgmlType::IQ3XXS => iq_quants::dequantize_iq3_xxs(src, dst),
+        GgmlType::IQ3S => iq_quants::dequantize_iq3_s(src, dst),
+        GgmlType::IQ1M => iq_quants::dequantize_iq1_m(src, dst),
         GgmlType::IQ2XXS => iq_quants::dequantize_iq2_xxs(src, dst),
         GgmlType::IQ2XS => iq_quants::dequantize_iq2_xs(src, dst),
         GgmlType::IQ2S => iq_quants::dequantize_iq2_s(src, dst),

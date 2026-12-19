@@ -1,16 +1,17 @@
-//! Chat template rendering (`minijinja`) and stop-token / stop-string handling for Inkling-2-Mini.
+//! Chat template rendering (`minijinja`) and stop-token / stop-string handling.
 //!
-//! Inkling-2's `tokenizer.chat_template` uses HuggingFace's `{%- generation -%}` /
-//! `{%- endgeneration -%}` tags (which standard Jinja2/MiniJinja don't recognize) and calls
-//! `raise_exception(...)`. We strip the generation tags before compiling and register
-//! `raise_exception` on the MiniJinja environment.
+//! Supports HuggingFace Jinja2 chat templates across Inkling-2, Llama 3, Qwen 2.5 / Qwen 3,
+//! Mistral, SmolLM, and Phi-3:
+//! - Strips HF `{%- generation -%}` / `{%- endgeneration -%}` tags
+//! - Registers `raise_exception(...)`
+//! - Exposes `bos_token`, `eos_token`, `add_generation_prompt`, and optional `reasoning_effort`
 
 use std::collections::BTreeMap;
 use std::io;
 
 use minijinja::{context, Environment, Error, ErrorKind, Value};
 
-use crate::gguf::GgufFile;
+use crate::gguf::{GgufFile, MetadataValue};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,8 @@ pub fn strip_hf_generation_tags(src: &str) -> String {
 
 pub struct ChatTemplate {
     env: Environment<'static>,
+    bos_token: String,
+    eos_token: String,
 }
 
 impl ChatTemplate {
@@ -69,7 +72,26 @@ impl ChatTemplate {
                     "Missing tokenizer.chat_template in GGUF metadata",
                 )
             })?;
-        Self::from_source(raw)
+
+        let lookup_tok = |meta_key: &str| -> String {
+            let id = match gguf.metadata.get(meta_key).and_then(|v| v.as_u32()) {
+                Some(id) => id as usize,
+                None => return String::new(),
+            };
+            match gguf.metadata.get("tokenizer.ggml.tokens") {
+                Some(MetadataValue::Array(arr)) => arr
+                    .get(id)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                _ => String::new(),
+            }
+        };
+
+        let mut ct = Self::from_source(raw)?;
+        ct.bos_token = lookup_tok("tokenizer.ggml.bos_token_id");
+        ct.eos_token = lookup_tok("tokenizer.ggml.eos_token_id");
+        Ok(ct)
     }
 
     pub fn from_source(raw: &str) -> io::Result<Self> {
@@ -79,19 +101,31 @@ impl ChatTemplate {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_template_owned("chat".to_string(), cleaned)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("chat_template compile error: {e}")))?;
-        Ok(Self { env })
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("chat_template compile error: {e}"),
+                )
+            })?;
+        Ok(Self {
+            env,
+            bos_token: String::new(),
+            eos_token: String::new(),
+        })
     }
 
-    /// Renders `messages` through Inkling-2's Jinja2 chat template.
-    /// `reasoning_effort` defaults to `None` (which lets the template use its built-in default `0.9`).
+    /// Renders `messages` through the GGUF's Jinja2 chat template.
+    /// `reasoning_effort` defaults to `None` (which lets the template use its built-in default).
     pub fn render(
         &self,
         messages: &[ChatMessage],
         reasoning_effort: Option<f32>,
     ) -> io::Result<String> {
         let tmpl = self.env.get_template("chat").map_err(|e| {
-            io::Error::new(io::ErrorKind::Other, format!("Missing compiled chat template: {e}"))
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("Missing compiled chat template: {e}"),
+            )
         })?;
 
         let msg_values: Vec<Value> = messages
@@ -109,13 +143,22 @@ impl ChatTemplate {
                 messages => msg_values,
                 reasoning_effort => eff,
                 add_generation_prompt => true,
+                bos_token => self.bos_token.as_str(),
+                eos_token => self.eos_token.as_str(),
             )),
             None => tmpl.render(context!(
                 messages => msg_values,
                 add_generation_prompt => true,
+                bos_token => self.bos_token.as_str(),
+                eos_token => self.eos_token.as_str(),
             )),
         }
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("chat_template render error: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("chat_template render error: {e}"),
+            )
+        })?;
 
         Ok(rendered)
     }
@@ -129,19 +172,34 @@ pub struct StopCriteria {
 }
 
 impl StopCriteria {
-    /// Default stop criteria for Inkling-2:
-    /// - `eos_token_id` (`200006` `<|content_model_end_sampling|>`)
-    /// - `eot_token_id` if present and distinct from `<|end_message|>`
+    /// Default stop criteria for any GGUF tokenizer:
+    /// - `eos_token_id`
+    /// - `eot_token_id` if present and distinct from Inkling-2's `<|end_message|>`
+    /// - Common turn-end tokens (`<|im_end|>`, `<|eot_id|>`, `<|end_of_text|>`, `<|endoftext|>`, `</s>`)
+    ///   when present in the vocabulary
     /// - Plus any user-supplied stop strings.
     ///
-    /// Note: `<|end_message|>` (`200010`) is intentionally NOT a stop token because Inkling-2
-    /// emits `<|message_model|><|content_thinking|>...<|end_message|>` before starting the
-    /// final answer `<|message_model|><|content_text|>...<|end_message|><|content_model_end_sampling|>`.
+    /// Note: `<|end_message|>` is intentionally NOT a stop token because Inkling-2 emits
+    /// `<|message_model|><|content_thinking|>...<|end_message|>` before starting the final answer
+    /// `<|message_model|><|content_text|>...<|end_message|><|content_model_end_sampling|>`.
     pub fn default_for_tokenizer(tok: &Tokenizer, stop_strings: Vec<String>) -> Self {
         let mut stop_token_ids = vec![tok.eos_token_id];
         let end_msg_id = tok.token_id("<|end_message|>");
         if tok.eot_token_id != tok.eos_token_id && Some(tok.eot_token_id) != end_msg_id {
             stop_token_ids.push(tok.eot_token_id);
+        }
+        for marker in [
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|end_of_text|>",
+            "<|endoftext|>",
+            "</s>",
+        ] {
+            if let Some(id) = tok.token_id(marker) {
+                if Some(id) != end_msg_id && !stop_token_ids.contains(&id) {
+                    stop_token_ids.push(id);
+                }
+            }
         }
         Self {
             stop_token_ids,
@@ -177,9 +235,10 @@ enum StreamSection {
     Answer,
 }
 
-/// Formats Inkling-2's streamed chat tokens cleanly for terminal display:
-/// strips `<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`, and `<|end_message|>`,
-/// renders thinking dimmed (or hides it with `hide_thinking`), and always resets ANSI state.
+/// Formats streamed chat tokens cleanly for terminal display across both Inkling-2
+/// (`<|content_thinking|>` / `<|content_text|>` / `<|end_message|>`) and Qwen 3 / DeepSeek
+/// (`<think>` / `</think>`): renders thinking dimmed (or hides it with `hide_thinking`),
+/// and always resets ANSI state.
 pub struct ChatStreamFormatter {
     hide_thinking: bool,
     raw_tags: bool,
@@ -210,7 +269,7 @@ impl ChatStreamFormatter {
 
         match piece {
             "<|message_model|>" | "<|content_model_end_sampling|>" => Ok(()),
-            "<|content_thinking|>" => {
+            "<|content_thinking|>" | "<think>" => {
                 self.section = StreamSection::Thinking;
                 if !self.hide_thinking {
                     write!(w, "\x1b[2m[Thinking]\n")?;
@@ -220,7 +279,7 @@ impl ChatStreamFormatter {
                 }
                 Ok(())
             }
-            "<|content_text|>" => {
+            "<|content_text|>" | "</think>" => {
                 if self.thinking_active_ansi {
                     write!(w, "\x1b[0m\n\n")?;
                     self.thinking_active_ansi = false;

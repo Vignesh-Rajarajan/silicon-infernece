@@ -2,7 +2,7 @@
 
 A from-scratch Rust + Apple Metal GGUF inference engine built for **Apple Silicon** (developed and tuned on a **16 GB MacBook Air M2**), with zero C++/llama.cpp runtime dependencies.
 
-It ships with a zero-copy `mmap` GGUF loader, 15 GGML quantization kernels (CPU integer `vec_dot` + Metal SIMD-group / `simdgroup_half8x8` MMA), an interactive multi-turn REPL, a local OpenAI-compatible HTTP/SSE server, and bit-exact parity tooling against `llama.cpp`. Currently implements the **`inkling2_loop`** architecture (**Inkling-2-Mini**, 26.4B params, 7.23 GiB `UD-IQ1_S`), with a reusable GGUF/Metal foundation designed to expand to standard open models.
+It ships with a zero-copy `mmap` GGUF loader, **22 GGML quantization kernels** (CPU integer `vec_dot` + Metal SIMD-group / `simdgroup_half8x8` MMA), GPT-2 BPE & SentencePiece tokenizers, an interactive multi-turn REPL, a local OpenAI-compatible HTTP/SSE server, and parity tooling against `llama.cpp`. It natively runs both **`inkling2_loop`** (**Inkling-2-Mini**, 26.4B MoE) and standard open Transformer GGUFs (**Llama 2/3, Qwen 2/2.5/3, Mistral, SmolLM, Phi-3**) with automatic architecture detection from GGUF metadata.
 
 > For the deep-dive engineering notebook—how we debugged the graph, hit 32/32 greedy parity, and profiled our way from `0.19 tok/s` to `16+ tok/s` decode and `46+ tok/s` prefill—see [`LEARNINGS.md`](LEARNINGS.md).
 
@@ -29,7 +29,7 @@ Measured on Inkling-2-Mini (`UD-IQ1_S`, 7.23 GiB):
 - **macOS on Apple Silicon** (M1/M2/M3/M4) for `--backend metal`
   - Works with Xcode Command Line Tools alone: `build.rs` tries AOT `xcrun metal` compilation first and falls back seamlessly to runtime `newLibraryWithSource` (~150 ms).
   - CPU execution (`--backend cpu`) builds and runs on any platform.
-- A supported GGUF model file (currently `inkling2_loop`, e.g., `Inkling-2-Mini-UD-IQ1_S.gguf`).
+- A supported GGUF model file (`inkling2_loop`, `llama`, `qwen2`, `qwen3`, `qwen35`, `mistral`, `smollm`, or `phi3`).
 
 ---
 
@@ -232,15 +232,23 @@ cargo run --release --example tensor_types -- /path/to/model.gguf
 
 ## Model Compatibility & Roadmap
 
-**Current scope:** `silicon-infer` currently executes the **`inkling2_loop`** architecture only (Inkling-2-Mini). Standard open models such as Llama 3, Qwen 2.5/3, Mistral, Gemma, or DeepSeek will be rejected at load time (`general.architecture != "inkling2_loop"`), because their forward pass uses RoPE + SwiGLU + standard residual blocks rather than Inkling-2's looped core, depth-residual attention, short convolutions, and NoPE relative-bias attention.
+**Supported architectures (CPU + Metal GPU, auto-detected via `general.architecture`):**
+- **`inkling2_loop`**: Inkling-2-Mini (48-visit looped core, depth-residual attention, short convolutions, NoPE relative-bias attention, 8-of-128 MoE)
+- **Standard RoPE + GQA + SwiGLU Transformers**:
+  - `llama` (Llama 2, Llama 3 / 3.1 / 3.2 / 3.3, TinyLlama)
+  - `qwen2` (Qwen 2 / 2.5 — NeoX RoPE + Q/K/V biases + sliding window)
+  - `qwen3` (Qwen 3 dense — NeoX RoPE + per-head Q/K RMSNorm + non-square `head_dim` + `<think>` tag formatting)
+  - `qwen35` (Qwen 3.5 hybrid — Gated DeltaNet layers plus gated full attention, partial NeoX RoPE)
+  - `mistral`, `smollm`, `phi3`
 
-**What is already model-agnostic and reusable:**
-- Generic GGUF loader (`src/gguf.rs`), zero-copy `mmap` (`src/mmap.rs`), and Metal `newBufferWithBytesNoCopy` binding (`src/metal/buffers.rs`)
-- CPU & Metal quantization/GEMM kernels for 15 GGML formats (including `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`)
-- Byte-level BPE tokenizer (`src/tokenizer.rs`), sampling (`src/sampler.rs`), and the OpenAI HTTP/SSE server (`src/server.rs`)
+**Supported GGML quantization formats (24 formats on both CPU & Metal decode + batched GEMM prefill):**
+`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_0`, `NVFP4`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`.
 
-**To add standard open models (Llama 3 / Qwen 2.5–3 / Mistral):**
-1. Add a `ModelArch` dispatch layer (`Inkling2` vs `Llama` / `Qwen`) keyed off `general.architecture`.
-2. Add RoPE, SwiGLU, and standard GQA causal attention kernels (reusing the existing `matvec_*` and `simdgroup_half8x8` GEMM kernels).
-3. Add `Q4_0` / `Q3_K` / `Q2_K` kernels if targeting community GGUFs outside `Q4_K`/`Q6_K`/`Q8_0`.
-4. Make `ChatStreamFormatter` / `TagRouter` / REPL turns template-driven (supporting `<think>...</think>` and arbitrary Jinja chat templates).
+**Supported tokenizers & chat formats:**
+- GPT-2 byte-level BPE (`tokenizer.ggml.model == "gpt2"`) and SentencePiece (`"llama"` with `▁` space prefix & `<0xXX>` byte fallback)
+- Arbitrary HuggingFace Jinja2 `tokenizer.chat_template` via MiniJinja (`bos_token`, `eos_token`, `add_generation_prompt`, `reasoning_effort`), plus clean fallback for base models without a chat template
+- Reasoning tag routing in CLI & OpenAI SSE (`<|content_thinking|>` / `<|content_text|>` and `<think>` / `</think>`)
+
+**Not yet supported (clear error on load):**
+- Standard MoE architectures (`qwen3moe`, `mixtral`, `deepseek2`)
+- Non-SwiGLU / hybrid architectures (`gemma2` / `gemma3`, `mamba`, `rwkv`, vision/multimodal encoders)

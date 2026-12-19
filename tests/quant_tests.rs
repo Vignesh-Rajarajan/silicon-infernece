@@ -240,3 +240,148 @@ fn test_act_quant_q8_0_and_q8_k() {
         }
     }
 }
+
+#[test]
+fn test_standard_quants_q4_0_q4_1_q5_0_q5_1_iq4_nl_q2_k_q3_k() {
+    use silicon_infer::quant::fp4::f32_to_f16;
+
+    // 1. Q4_0: d=0.5, qs[j] = lo=0 -> (0-8)*0.5 = -4.0, hi=15 -> (15-8)*0.5 = +3.5
+    let mut b_q4_0 = [0u8; 18];
+    b_q4_0[0..2].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+    b_q4_0[2..18].fill(0xF0);
+    let mut out32 = [0.0f32; 32];
+    quant::dequantize_row(GgmlType::Q4_0, &b_q4_0, &mut out32);
+    for i in 0..16 {
+        assert!((out32[i] - (-4.0)).abs() < 1e-6);
+        assert!((out32[i + 16] - 3.5).abs() < 1e-6);
+    }
+
+    // 2. Q4_1: d=0.5, m=-1.0, qs=0xF2 -> lo=2 -> 0.0, hi=15 -> 6.5
+    let mut b_q4_1 = [0u8; 20];
+    b_q4_1[0..2].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+    b_q4_1[2..4].copy_from_slice(&f32_to_f16(-1.0).to_le_bytes());
+    b_q4_1[4..20].fill(0xF2);
+    quant::dequantize_row(GgmlType::Q4_1, &b_q4_1, &mut out32);
+    for i in 0..16 {
+        assert!((out32[i] - 0.0).abs() < 1e-6);
+        assert!((out32[i + 16] - 6.5).abs() < 1e-6);
+    }
+
+    // 3. Q5_0: d=1.0, qh=0xFFFF0000 (low 16 have bit4=0, high 16 have bit4=1), qs=0x00
+    // -> low 16: (0 - 16)*1 = -16, high 16: (16 - 16)*1 = 0
+    let mut b_q5_0 = [0u8; 22];
+    b_q5_0[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+    b_q5_0[2..6].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+    quant::dequantize_row(GgmlType::Q5_0, &b_q5_0, &mut out32);
+    for i in 0..16 {
+        assert!((out32[i] - (-16.0)).abs() < 1e-6);
+        assert!((out32[i + 16] - 0.0).abs() < 1e-6);
+    }
+
+    // 4. Q5_1: d=0.25, m=1.0, qh=0xFFFF_FFFF, qs=0x10 -> lo=16 -> 5.0, hi=17 -> 5.25
+    let mut b_q5_1 = [0u8; 24];
+    b_q5_1[0..2].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+    b_q5_1[2..4].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+    b_q5_1[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    b_q5_1[8..24].fill(0x10);
+    quant::dequantize_row(GgmlType::Q5_1, &b_q5_1, &mut out32);
+    for i in 0..16 {
+        assert!((out32[i] - 5.0).abs() < 1e-6);
+        assert!((out32[i + 16] - 5.25).abs() < 1e-6);
+    }
+
+    // 5. IQ4_NL: d=1.0, qs[j] = 0xF0 -> lo=KVALUES_IQ4NL[0]=-127, hi=KVALUES_IQ4NL[15]=+113
+    let mut b_iq4nl = [0u8; 18];
+    b_iq4nl[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+    b_iq4nl[2..18].fill(0xF0);
+    quant::dequantize_row(GgmlType::IQ4NL, &b_iq4nl, &mut out32);
+    for i in 0..16 {
+        assert!((out32[i] - (-127.0)).abs() < 1e-6);
+        assert!((out32[i + 16] - 113.0).abs() < 1e-6);
+    }
+
+    // 6. Q2_K: all scales=0x12 (sc=2, m=1), all qs=0x55 (every 2-bit q=1), d=1.0, dmin=0.5
+    // -> every element = 1.0*2*1 - 0.5*1 = 1.5
+    let mut b_q2k = [0u8; 84];
+    b_q2k[0..16].fill(0x12);
+    b_q2k[16..80].fill(0x55);
+    b_q2k[80..82].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+    b_q2k[82..84].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+    let mut out256 = [0.0f32; 256];
+    quant::dequantize_row(GgmlType::Q2K, &b_q2k, &mut out256);
+    for &v in &out256 {
+        assert!((v - 1.5).abs() < 1e-5, "Q2_K expected 1.5, got {v}");
+    }
+
+    // 7. Q3_K: hmask=0xFF (bit2=1 -> no -4 subtract), qs=0x55 (all 2-bit q=1),
+    // scales all 0 -> raw_scale = 0 - 32 = -32, d = 0.25 -> dl = -8.0 -> every element = -8.0
+    let mut b_q3k = [0u8; 110];
+    b_q3k[0..32].fill(0xFF);
+    b_q3k[32..96].fill(0x55);
+    b_q3k[108..110].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+    quant::dequantize_row(GgmlType::Q3K, &b_q3k, &mut out256);
+    for &v in &out256 {
+        assert!((v - (-8.0)).abs() < 1e-5, "Q3_K expected -8.0, got {v}");
+    }
+}
+
+#[test]
+fn test_iq1_m_and_iq3_s_bit_layouts() {
+    // IQ1_M: qs/qh zero, scale nibbles pack f16(1.0)=0x3C00, 3-bit scales zero.
+    // Grid 0 is eight signed -1s, delta is +0.125, so every weight is -0.875.
+    let mut iq1 = [0u8; 56];
+    iq1[52..54].copy_from_slice(&0xC000u16.to_le_bytes());
+    iq1[54..56].copy_from_slice(&0x3000u16.to_le_bytes());
+    let mut out = [0.0f32; 256];
+    quant::dequantize_row(GgmlType::IQ1M, &iq1, &mut out);
+    for &v in &out {
+        assert!((v - (-0.875)).abs() < 1e-6, "IQ1_M zero block got {v}");
+    }
+
+    // qh[0]=0x01 selects grid 0x100 for the first 8 weights and keeps delta +.
+    iq1[32] = 0x01;
+    quant::dequantize_row(GgmlType::IQ1M, &iq1, &mut out);
+    let grid = silicon_infer::quant::grids::IQ1S_GRID[0x100].to_le_bytes();
+    for j in 0..8 {
+        let expect = grid[j] as i8 as f32 + 0.125;
+        assert!(
+            (out[j] - expect).abs() < 1e-5,
+            "IQ1_M[{j}] got {} want {expect}",
+            out[j]
+        );
+    }
+    assert!((out[8] - (-0.875)).abs() < 1e-6);
+    // qh bit 0x08 flips only the first group's delta.
+    iq1[32] = 0x08;
+    quant::dequantize_row(GgmlType::IQ1M, &iq1, &mut out);
+    assert!((out[0] - (-1.125)).abs() < 1e-5, "IQ1_M delta bit got {}", out[0]);
+    assert!((out[8] - (-0.875)).abs() < 1e-5);
+
+    // IQ3_S: d=1, everything else zero -> grid 0 magnitudes are 1 and signs are +.
+    let mut iq3 = [0u8; 110];
+    iq3[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+    quant::dequantize_row(GgmlType::IQ3S, &iq3, &mut out);
+    for &v in &out {
+        assert!((v - 1.0).abs() < 1e-6, "IQ3_S zero block got {v}");
+    }
+
+    // scales[0]=0x01 -> db=3 on the first 32 weights, db=1 on the next 32.
+    // signs[0]=0x01 flips the first magnitude. qh[0]=0x01 selects grid 256
+    // (bytes 05 05 0b 05) for the first four weights.
+    iq3[106] = 0x01;
+    iq3[74] = 0x01;
+    iq3[66] = 0x01;
+    quant::dequantize_row(GgmlType::IQ3S, &iq3, &mut out);
+    let mag = silicon_infer::quant::grids::IQ3S_GRID[256].to_le_bytes();
+    for j in 0..4 {
+        let sign = if j == 0 { -1.0 } else { 1.0 };
+        let expect = 3.0 * mag[j] as f32 * sign;
+        assert!(
+            (out[j] - expect).abs() < 1e-4,
+            "IQ3_S[{j}] got {} want {expect}",
+            out[j]
+        );
+    }
+    assert!((out[4] - 3.0).abs() < 1e-5);
+    assert!((out[32] - 1.0).abs() < 1e-5);
+}

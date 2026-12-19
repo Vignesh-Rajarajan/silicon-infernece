@@ -35,8 +35,17 @@ pub fn act_quant_for_weight(weight_ty: GgmlType) -> ActQuantKind {
     match weight_ty {
         GgmlType::F32 | GgmlType::F16 => ActQuantKind::None,
         GgmlType::BF16 => ActQuantKind::Bf16,
-        GgmlType::Q8_0 | GgmlType::Q2_0 | GgmlType::NVFP4 => ActQuantKind::Q8_0,
-        GgmlType::Q4K
+        GgmlType::Q4_0
+        | GgmlType::Q4_1
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::IQ4NL
+        | GgmlType::Q8_0
+        | GgmlType::Q2_0
+        | GgmlType::NVFP4 => ActQuantKind::Q8_0,
+        GgmlType::Q2K
+        | GgmlType::Q3K
+        | GgmlType::Q4K
         | GgmlType::Q5K
         | GgmlType::Q6K
         | GgmlType::IQ4XS
@@ -44,7 +53,9 @@ pub fn act_quant_for_weight(weight_ty: GgmlType) -> ActQuantKind {
         | GgmlType::IQ2XXS
         | GgmlType::IQ2XS
         | GgmlType::IQ2S
-        | GgmlType::IQ1S => ActQuantKind::Q8K,
+        | GgmlType::IQ1S
+        | GgmlType::IQ1M
+        | GgmlType::IQ3S => ActQuantKind::Q8K,
         _ => ActQuantKind::None,
     }
 }

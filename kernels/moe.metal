@@ -205,10 +205,10 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_MOE_GATE_UP4_KERNEL(moe_gate_up_iq2_xxs, dot_row4_iq2_xxs(gate0, up0, gate1, up1, x, p.d_model, lane, grids))
-DEFINE_MOE_GATE_UP4_KERNEL(moe_gate_up_iq2_xs,  dot_row4_iq2_xs(gate0, up0, gate1, up1, x, p.d_model, lane, grids))
-DEFINE_MOE_GATE_UP4_KERNEL(moe_gate_up_iq2_s,   dot_row4_iq2_s(gate0, up0, gate1, up1, x, p.d_model, lane, grids))
-DEFINE_MOE_GATE_UP4_KERNEL(moe_gate_up_iq1_s,   dot_row4_iq1_s(gate0, up0, gate1, up1, x, p.d_model, lane, grids))
+DEFINE_MOE_GATE_UP4_KERNEL(moe_gate_up_iq2_xxs, dot_row4_iq2_xxs_32(gate0, up0, gate1, up1, x, p.d_model, lane, grids))
+DEFINE_MOE_GATE_UP4_KERNEL(moe_gate_up_iq2_xs,  dot_row4_iq2_xs_32(gate0, up0, gate1, up1, x, p.d_model, lane, grids))
+DEFINE_MOE_GATE_UP4_KERNEL(moe_gate_up_iq2_s,   dot_row4_iq2_s_32(gate0, up0, gate1, up1, x, p.d_model, lane, grids))
+DEFINE_MOE_GATE_UP4_KERNEL(moe_gate_up_iq1_s,   dot_row4_iq1_s_32(gate0, up0, gate1, up1, x, p.d_model, lane, grids))
 
 DEFINE_MOE_GATE_UP_KERNEL(moe_gate_up_f32,      dot_row2_f32(gate_ptr, up_ptr, x, p.d_model, lane))
 DEFINE_MOE_GATE_UP_KERNEL(moe_gate_up_f16,      dot_row2_f16(gate_ptr, up_ptr, x, p.d_model, lane))

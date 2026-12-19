@@ -19,8 +19,8 @@ use crate::mmap::MmapFile;
 use crate::model::kv_cache::DEFAULT_MAX_CTX;
 use crate::quant;
 use crate::quant::grids::{
-    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_FP4,
-    KVALUES_IQ4NL,
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
+    KVALUES_FP4, KVALUES_IQ4NL,
 };
 
 const PAGE_SIZE: usize = 16384; // Apple Silicon VM page size (16 KB)
@@ -41,6 +41,7 @@ pub struct IqGrids {
     pub ksigns_iq2xs: [u8; 128],
     pub kvalues_iq4nl: [i8; 16],
     pub kvalues_fp4: [i8; 16],
+    pub iq3s_grid: [u32; 512],
 }
 
 impl IqGrids {
@@ -54,6 +55,7 @@ impl IqGrids {
             ksigns_iq2xs: KSIGNS_IQ2XS,
             kvalues_iq4nl: KVALUES_IQ4NL,
             kvalues_fp4: KVALUES_FP4,
+            iq3s_grid: IQ3S_GRID,
         };
         let len = std::mem::size_of::<IqGrids>();
         let buf = alloc_shared(device, len)?;

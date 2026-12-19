@@ -6,17 +6,17 @@ use std::process;
 use std::time::Instant;
 
 use silicon_infer::chat::{ChatMessage, ChatStreamFormatter, ChatTemplate, StopCriteria};
-use silicon_infer::config::{env_bool, env_var, Inkling2Config, RuntimeConfig};
-use silicon_infer::engine::Engine;
+use silicon_infer::config::{env_bool, env_var, RuntimeConfig};
+use silicon_infer::engine::AnyCpuEngine;
 use silicon_infer::gguf::GgufFile;
 use silicon_infer::mmap::MmapFile;
-use silicon_infer::model::inkling::{ForwardOpts, Inkling2Model};
-use silicon_infer::model::kv_cache::ModelState;
+use silicon_infer::model::inkling::ForwardOpts;
+use silicon_infer::model::{CpuModel, ModelConfig};
 use silicon_infer::sampler::Sampler;
 use silicon_infer::tokenizer::Tokenizer;
 
 #[cfg(target_os = "macos")]
-use silicon_infer::metal::{percentiles, MetalModel, MetalTokenStats, M2_PEAK_BW_GBS};
+use silicon_infer::metal::{percentiles, AnyMetalModel, MetalTokenStats, M2_PEAK_BW_GBS};
 #[cfg(target_os = "macos")]
 use silicon_infer::server::{run_metal_server, ServerConfig};
 
@@ -510,29 +510,30 @@ fn build_sampler(cli: &Cli) -> Sampler {
 #[cfg(target_os = "macos")]
 fn run_metal_check(
     cli: &Cli,
-    cfg: &Inkling2Config,
+    cfg: &ModelConfig,
     gguf: &GgufFile,
     mmap: &MmapFile,
     tok: &Tokenizer,
     rendered_prompt: &str,
 ) {
     let t0 = Instant::now();
-    let cpu_model = Inkling2Model::load(cfg.clone(), gguf, mmap).expect("CPU model load failed");
-    let gpu_model = MetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
+    let cpu_model = CpuModel::load(cfg.clone(), gguf, mmap).expect("CPU model load failed");
+    let gpu_model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let prompt_ids = tok.encode(rendered_prompt);
+    let prompt_ids = tok.encode_prompt(rendered_prompt, !cfg.is_inkling());
     assert!(!prompt_ids.is_empty(), "prompt encoded to 0 tokens");
 
     eprintln!(
-        "Loaded CPU + Metal ({}) in {:.2} ms | prompt_tokens={} | check_decode_tokens={}",
-        gpu_model.dev.name(),
+        "Loaded {} on CPU + Metal ({}) in {:.2} ms | prompt_tokens={} | check_decode_tokens={}",
+        cfg.summary(),
+        gpu_model.dev().name(),
         load_ms,
         prompt_ids.len(),
         cli.max_tokens
     );
 
-    let mut cpu_state = ModelState::with_max_ctx(cfg, cli.ctx_size.min(cfg.context_length));
+    let mut cpu_state = cpu_model.new_state_with_max_ctx(cli.ctx_size.min(cfg.context_length()));
     let mut gpu_state = gpu_model
         .new_state_with_max_ctx(cli.ctx_size)
         .expect("MetalState alloc failed");
@@ -546,13 +547,16 @@ fn run_metal_check(
     let mut last_cpu_logits = Vec::new();
     let mut last_gpu_logits = Vec::new();
 
-    // 1. Prompt prefill with full per-visit trace comparison
+    // 1. Prompt prefill with full per-layer/visit trace comparison
     for (step, &tid) in prompt_ids.iter().enumerate() {
         let is_last = step + 1 == prompt_ids.len();
         let mut cpu_nodes: HashMap<(String, usize), Vec<f32>> = HashMap::new();
         {
             let mut cb = |name: &str, v: usize, data: &[f32]| {
-                if matches!(name, "embd_normed" | "attn_out" | "ffn_moe_out" | "l_out") {
+                if matches!(
+                    name,
+                    "embd" | "embd_normed" | "attn_out" | "ffn_out" | "ffn_moe_out" | "l_out"
+                ) {
                     cpu_nodes.insert((name.to_string(), v), data.to_vec());
                 }
             };
@@ -627,7 +631,7 @@ fn run_metal_check(
         }
     }
 
-    // 3. Step 3 Batched/Chunked Prefill parity check (logits + 1st decode step against CPU f32)
+    // 3. Batched/Chunked Prefill parity check (logits + 1st decode step against CPU f32)
     let mut chunk_state = gpu_model
         .new_state_with_max_ctx(cli.ctx_size)
         .expect("MetalState alloc failed");
@@ -645,7 +649,7 @@ fn run_metal_check(
     let node_ok = min_node_cos > 0.999;
     let tok_ok = matched == cli.max_tokens;
     eprintln!(
-        "\n=== M6 Metal Check Exit Gate ===\n\
+        "\n=== Metal Check Exit Gate ===\n\
          \x20 every node cos > 0.999 : {} ({:.6})\n\
          \x20 decode logits min_cos  : {:.6}\n\
          \x20 greedy token parity    : {} ({}/{})\n\
@@ -671,14 +675,14 @@ fn run_metal_check(
 #[cfg(target_os = "macos")]
 fn run_metal(
     cli: &Cli,
-    cfg: &Inkling2Config,
+    cfg: &ModelConfig,
     gguf: &GgufFile,
     mmap: &MmapFile,
     tok: &Tokenizer,
     rendered_prompt: &str,
 ) {
     let t0 = Instant::now();
-    let model = MetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
+    let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
     let mut state = model
         .new_state_with_max_ctx(cli.ctx_size)
         .expect("MetalState alloc failed");
@@ -688,15 +692,16 @@ fn run_metal(
     let stop = StopCriteria::default_for_tokenizer(tok, cli.stop_strings.clone());
 
     eprintln!(
-        "Loaded {} on Metal ({}) in {:.2} ms | mode={} | bench={}",
-        cfg.name,
-        model.dev.name(),
+        "Loaded {} ({}) on Metal ({}) in {:.2} ms | mode={} | bench={}",
+        cfg.name(),
+        cfg.summary(),
+        model.dev().name(),
         load_ms,
         if cli.chat { "chat" } else { "raw" },
         cli.bench
     );
 
-    let prompt_ids = tok.encode(rendered_prompt);
+    let prompt_ids = tok.encode_prompt(rendered_prompt, !cfg.is_inkling());
     assert!(!prompt_ids.is_empty(), "prompt encoded to 0 tokens");
 
     if !cli.chat && !cli.bench {
@@ -837,78 +842,102 @@ fn run_metal(
     }
 
     if cli.profile {
-        // 1. Batched prefill chunk profile (64 tokens on a fresh state)
-        let mut chunk_ids = Vec::with_capacity(64);
-        while chunk_ids.len() < 64 {
-            chunk_ids.extend_from_slice(&prompt_ids);
-        }
-        chunk_ids.truncate(64);
-        let mut pstate = model.new_state().expect("MetalState alloc failed");
-        let p_rows = model.profile_chunk(&chunk_ids, &mut pstate);
-        let p_total_ms: f64 = p_rows.iter().map(|r| r.1).sum();
-        let p_total_b: u64 = p_rows.iter().map(|r| r.2).sum();
-        eprintln!(
-            "\n=== Metal Per-Stage GPU Profile ({}-token prefill chunk) ===\n{:26} | {:>8} | {:>6} | {:>9} | {:>8} | {:>5}",
-            chunk_ids.len(), "stage", "gpu_ms", "%_tot", "read_MB", "GB/s", "calls"
-        );
-        for (name, ms, bytes, calls) in &p_rows {
-            let pct = if p_total_ms > 0.0 { (*ms / p_total_ms) * 100.0 } else { 0.0 };
-            let mb = *bytes as f64 / 1e6;
-            let gbs = if *ms > 0.0 { (*bytes as f64) / (*ms * 1e6) } else { 0.0 };
-            eprintln!("{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | {:>5}", name, ms, pct, mb, gbs, calls);
-        }
-        let p_tot_gbs = if p_total_ms > 0.0 { (p_total_b as f64) / (p_total_ms * 1e6) } else { 0.0 };
-        eprintln!(
-            "{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | ({:.1} tok/s)",
-            "TOTAL",
-            p_total_ms,
-            100.0,
-            p_total_b as f64 / 1e6,
-            p_tot_gbs,
-            if p_total_ms > 0.0 { chunk_ids.len() as f64 / (p_total_ms / 1000.0) } else { 0.0 },
-        );
+        if let (AnyMetalModel::Inkling2(m), silicon_infer::metal::AnyMetalState::Inkling2(st)) =
+            (&model, &mut state)
+        {
+            // 1. Batched prefill chunk profile (64 tokens on a fresh state)
+            let mut chunk_ids = Vec::with_capacity(64);
+            while chunk_ids.len() < 64 {
+                chunk_ids.extend_from_slice(&prompt_ids);
+            }
+            chunk_ids.truncate(64);
+            let mut pstate = m.new_state().expect("MetalState alloc failed");
+            let p_rows = m.profile_chunk(&chunk_ids, &mut pstate);
+            let p_total_ms: f64 = p_rows.iter().map(|r| r.1).sum();
+            let p_total_b: u64 = p_rows.iter().map(|r| r.2).sum();
+            eprintln!(
+                "\n=== Metal Per-Stage GPU Profile ({}-token prefill chunk) ===\n{:26} | {:>8} | {:>6} | {:>9} | {:>8} | {:>5}",
+                chunk_ids.len(), "stage", "gpu_ms", "%_tot", "read_MB", "GB/s", "calls"
+            );
+            for (name, ms, bytes, calls) in &p_rows {
+                let pct = if p_total_ms > 0.0 { (*ms / p_total_ms) * 100.0 } else { 0.0 };
+                let mb = *bytes as f64 / 1e6;
+                let gbs = if *ms > 0.0 { (*bytes as f64) / (*ms * 1e6) } else { 0.0 };
+                eprintln!("{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | {:>5}", name, ms, pct, mb, gbs, calls);
+            }
+            let p_tot_gbs = if p_total_ms > 0.0 { (p_total_b as f64) / (p_total_ms * 1e6) } else { 0.0 };
+            eprintln!(
+                "{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | ({:.1} tok/s)",
+                "TOTAL",
+                p_total_ms,
+                100.0,
+                p_total_b as f64 / 1e6,
+                p_tot_gbs,
+                if p_total_ms > 0.0 { chunk_ids.len() as f64 / (p_total_ms / 1000.0) } else { 0.0 },
+            );
 
-        // 2. Single warm decode token profile
-        let rows = model.profile_token(*history.last().unwrap(), &mut state);
-        let total_ms: f64 = rows.iter().map(|r| r.1).sum();
-        let total_b: u64 = rows.iter().map(|r| r.2).sum();
-        eprintln!(
-            "\n=== Metal Per-Stage GPU Profile (1 warm decode token) ===\n{:26} | {:>8} | {:>6} | {:>9} | {:>8} | {:>5}",
-            "stage", "gpu_ms", "%_tot", "read_MB", "GB/s", "calls"
-        );
-        for (name, ms, bytes, calls) in &rows {
-            let pct = if total_ms > 0.0 { (*ms / total_ms) * 100.0 } else { 0.0 };
-            let mb = *bytes as f64 / 1e6;
-            let gbs = if *ms > 0.0 { (*bytes as f64) / (*ms * 1e6) } else { 0.0 };
-            eprintln!("{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | {:>5}", name, ms, pct, mb, gbs, calls);
+            // 2. Single warm decode token profile
+            let rows = m.profile_token(*history.last().unwrap(), st);
+            let total_ms: f64 = rows.iter().map(|r| r.1).sum();
+            let total_b: u64 = rows.iter().map(|r| r.2).sum();
+            eprintln!(
+                "\n=== Metal Per-Stage GPU Profile (1 warm decode token) ===\n{:26} | {:>8} | {:>6} | {:>9} | {:>8} | {:>5}",
+                "stage", "gpu_ms", "%_tot", "read_MB", "GB/s", "calls"
+            );
+            for (name, ms, bytes, calls) in &rows {
+                let pct = if total_ms > 0.0 { (*ms / total_ms) * 100.0 } else { 0.0 };
+                let mb = *bytes as f64 / 1e6;
+                let gbs = if *ms > 0.0 { (*bytes as f64) / (*ms * 1e6) } else { 0.0 };
+                eprintln!("{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | {:>5}", name, ms, pct, mb, gbs, calls);
+            }
+            let tot_gbs = if total_ms > 0.0 { (total_b as f64) / (total_ms * 1e6) } else { 0.0 };
+            eprintln!(
+                "{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} |",
+                "TOTAL", total_ms, 100.0, total_b as f64 / 1e6, tot_gbs
+            );
+        } else if let (AnyMetalModel::Qwen35(m), silicon_infer::metal::AnyMetalState::Qwen35(st)) =
+            (&model, &mut state)
+        {
+            let rows = m.profile_token(*history.last().unwrap(), st);
+            let total_ms: f64 = rows.iter().map(|r| r.1).sum();
+            let total_b: u64 = rows.iter().map(|r| r.2).sum();
+            eprintln!(
+                "\n=== Metal Per-Stage GPU Profile (1 warm decode token, qwen35) ===\n{:26} | {:>8} | {:>6} | {:>9} | {:>8} | {:>5}",
+                "stage", "gpu_ms", "%_tot", "read_MB", "GB/s", "calls"
+            );
+            for (name, ms, bytes, calls) in &rows {
+                let pct = if total_ms > 0.0 { (*ms / total_ms) * 100.0 } else { 0.0 };
+                let mb = *bytes as f64 / 1e6;
+                let gbs = if *ms > 0.0 { (*bytes as f64) / (*ms * 1e6) } else { 0.0 };
+                eprintln!("{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} | {:>5}", name, ms, pct, mb, gbs, calls);
+            }
+            let tot_gbs = if total_ms > 0.0 { (total_b as f64) / (total_ms * 1e6) } else { 0.0 };
+            eprintln!(
+                "{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} |",
+                "TOTAL", total_ms, 100.0, total_b as f64 / 1e6, tot_gbs
+            );
+        } else {
+            eprintln!("\n[profile] Per-stage profiling is currently implemented for inkling2_loop and qwen35; use --bench for per-token GPU latency & GB/s.");
         }
-        let tot_gbs = if total_ms > 0.0 { (total_b as f64) / (total_ms * 1e6) } else { 0.0 };
-        eprintln!(
-            "{:26} | {:>8.2} | {:>5.1}% | {:>9.1} | {:>8.1} |",
-            "TOTAL", total_ms, 100.0, total_b as f64 / 1e6, tot_gbs
-        );
     }
 }
 
 #[cfg(target_os = "macos")]
 fn run_metal_repl(
     cli: &Cli,
-    cfg: &Inkling2Config,
+    cfg: &ModelConfig,
     gguf: &GgufFile,
     mmap: &MmapFile,
     tok: &Tokenizer,
 ) {
     let t0 = Instant::now();
-    let model = MetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
+    let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
     let mut state = model
         .new_state_with_max_ctx(cli.ctx_size)
         .expect("MetalState alloc failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let tmpl = ChatTemplate::from_gguf(gguf).unwrap_or_else(|e| {
-        eprintln!("Failed to load chat template: {e}");
-        process::exit(1);
-    });
+    let tmpl = ChatTemplate::from_gguf(gguf).ok();
     let mut sampler = build_sampler(cli);
     let stop = StopCriteria::default_for_tokenizer(tok, cli.stop_strings.clone());
     let end_msg_id = tok.token_id("<|end_message|>");
@@ -918,14 +947,20 @@ fn run_metal_repl(
     let mut turn = 0usize;
     let mut history: Vec<u32> = Vec::new();
     let mut pending_tail: Vec<u32> = Vec::new();
+    let mut cached_tokens: Vec<u32> = Vec::new();
+    let mut chat_history: Vec<ChatMessage> = Vec::new();
+    if let Some(sys) = &cli.system_prompt {
+        chat_history.push(ChatMessage::system(sys));
+    }
 
     eprintln!(
-        "Loaded {} on Metal ({}) in {:.2} ms | REPL (max_tokens={}, max_ctx={}, effort={})",
-        cfg.name,
-        model.dev.name(),
+        "Loaded {} ({}) on Metal ({}) in {:.2} ms | REPL (max_tokens={}, max_ctx={}, effort={})",
+        cfg.name(),
+        cfg.arch(),
+        model.dev().name(),
         load_ms,
         cli.max_tokens,
-        state.max_ctx,
+        state.max_ctx(),
         effort.map(|e| format!("{e:.2}")).unwrap_or_else(|| "default".to_string()),
     );
     eprintln!("Commands: /clear (reset KV), /thinking (toggle thinking), /effort <0.0..0.99>, /exit");
@@ -957,6 +992,11 @@ fn run_metal_repl(
                     state.reset();
                     history.clear();
                     pending_tail.clear();
+                    cached_tokens.clear();
+                    chat_history.clear();
+                    if let Some(sys) = &cli.system_prompt {
+                        chat_history.push(ChatMessage::system(sys));
+                    }
                     turn = 0;
                     eprintln!("[cleared KV cache]");
                 }
@@ -991,29 +1031,64 @@ fn run_metal_repl(
             continue;
         }
 
-        let turn_ids: Vec<u32> = if turn == 0 {
-            let mut msgs = Vec::new();
-            if let Some(sys) = &cli.system_prompt {
-                msgs.push(ChatMessage::system(sys));
+        let turn_ids: Vec<u32> = if cfg.is_inkling() {
+            if turn == 0 {
+                let mut msgs = Vec::new();
+                if let Some(sys) = &cli.system_prompt {
+                    msgs.push(ChatMessage::system(sys));
+                }
+                msgs.push(ChatMessage::user(input));
+                let rendered = tmpl
+                    .as_ref()
+                    .expect("Inkling-2 GGUF missing tokenizer.chat_template")
+                    .render(&msgs, effort)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Failed to render chat template: {e}");
+                        process::exit(1);
+                    });
+                tok.encode(&rendered)
+            } else {
+                let mut ids = std::mem::take(&mut pending_tail);
+                let turn_str = format!("<|message_user|><|content_text|>{input}<|end_message|>");
+                ids.extend(tok.encode(&turn_str));
+                ids
             }
-            msgs.push(ChatMessage::user(input));
-            let rendered = tmpl.render(&msgs, effort).unwrap_or_else(|e| {
-                eprintln!("Failed to render chat template: {e}");
-                process::exit(1);
-            });
-            tok.encode(&rendered)
         } else {
-            let mut ids = std::mem::take(&mut pending_tail);
-            let turn_str = format!("<|message_user|><|content_text|>{input}<|end_message|>");
-            ids.extend(tok.encode(&turn_str));
-            ids
+            chat_history.push(ChatMessage::user(input));
+            let rendered = match &tmpl {
+                Some(t) => t.render(&chat_history, effort).unwrap_or_else(|e| {
+                    eprintln!("Failed to render chat template: {e}");
+                    process::exit(1);
+                }),
+                None => {
+                    let mut s = String::new();
+                    for m in &chat_history {
+                        s.push_str(&format!("{}: {}\n", m.role, m.content));
+                    }
+                    s.push_str("assistant: ");
+                    s
+                }
+            };
+            let full_ids = tok.encode_prompt(&rendered, true);
+            if !cached_tokens.is_empty()
+                && cached_tokens.len() < full_ids.len()
+                && full_ids.starts_with(cached_tokens.as_slice())
+                && state.pos() == cached_tokens.len()
+            {
+                full_ids[cached_tokens.len()..].to_vec()
+            } else {
+                state.reset();
+                history.clear();
+                cached_tokens.clear();
+                full_ids
+            }
         };
 
-        if state.pos + turn_ids.len() + 2 >= state.max_ctx {
+        if state.pos() + turn_ids.len() + 2 >= state.max_ctx() {
             eprintln!(
                 "[context limit reached ({}/{} tokens) — run /clear to start a fresh session]",
-                state.pos,
-                state.max_ctx
+                state.pos(),
+                state.max_ctx()
             );
             continue;
         }
@@ -1022,6 +1097,7 @@ fn run_metal_repl(
         let (mut last_logits, prefill_stats) = model.prefill(&turn_ids, &mut state);
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
         history.extend_from_slice(&turn_ids);
+        cached_tokens.extend_from_slice(&turn_ids);
 
         let mut formatter = ChatStreamFormatter::new(hide_thinking, cli.raw_tags);
         let mut generated_text = String::new();
@@ -1050,12 +1126,13 @@ fn run_metal_repl(
             }
 
             if step + 1 < cli.max_tokens {
-                if state.pos + 1 >= state.max_ctx {
+                if state.pos() + 1 >= state.max_ctx() {
                     eprintln!("\n[context limit reached mid-turn — run /clear]");
                     break;
                 }
                 let (logits, _) = model.forward_token(next_id, &mut state, true);
                 last_logits = logits;
+                cached_tokens.push(next_id);
                 decode_fwds += 1;
                 unforwarded_id = None;
             }
@@ -1063,15 +1140,17 @@ fn run_metal_repl(
         let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
         let _ = formatter.finish(&mut stdout);
 
-        // If the turn stopped before feeding <|end_message|> (e.g. hit -n max_tokens),
-        // queue the un-forwarded token and a closing <|end_message|> for the next prefill.
-        if let Some(uid) = unforwarded_id {
-            pending_tail.push(uid);
-        }
-        if let Some(em_id) = end_msg_id {
-            if last_gen_id != Some(em_id) {
-                pending_tail.push(em_id);
+        if cfg.is_inkling() {
+            if let Some(uid) = unforwarded_id {
+                pending_tail.push(uid);
             }
+            if let Some(em_id) = end_msg_id {
+                if last_gen_id != Some(em_id) {
+                    pending_tail.push(em_id);
+                }
+            }
+        } else {
+            chat_history.push(ChatMessage::assistant(generated_text.trim().to_string()));
         }
 
         turn += 1;
@@ -1094,8 +1173,8 @@ fn run_metal_repl(
             prefill_ms,
             generated_tokens,
             decode_tok_s,
-            state.pos,
-            state.max_ctx,
+            state.pos(),
+            state.max_ctx(),
         );
     }
 }
@@ -1108,7 +1187,10 @@ fn main() {
         eprintln!("Failed to open GGUF '{}': {e}", cli.model_path.display());
         process::exit(1);
     });
-    let cfg = Inkling2Config::from_gguf(&gguf).expect("Config parse failed");
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap_or_else(|e| {
+        eprintln!("Unsupported or invalid GGUF model: {e}");
+        process::exit(1);
+    });
     let tok = Tokenizer::from_gguf(&gguf).expect("Tokenizer load failed");
     let mmap = MmapFile::open(&cli.model_path).expect("mmap failed");
 
@@ -1158,7 +1240,8 @@ fn main() {
     }
 
     let rendered_prompt = render_prompt(&cli, &gguf);
-    let model = Inkling2Model::load(cfg.clone(), &gguf, &mmap).expect("Model load failed");
+    let prompt_ids = tok.encode_prompt(&rendered_prompt, !cfg.is_inkling());
+    let model = CpuModel::load(cfg.clone(), &gguf, &mmap).expect("Model load failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let opts = ForwardOpts {
@@ -1168,16 +1251,21 @@ fn main() {
     let stop = StopCriteria::default_for_tokenizer(&tok, cli.stop_strings);
 
     eprintln!(
-        "Loaded {} (24 layers -> {} visits) in {:.2} ms | emu={} | mode={} | threads={}",
-        cfg.name,
-        cfg.total_visits(),
+        "Loaded {} ({}) in {:.2} ms | emu={} | mode={} | threads={}",
+        cfg.name(),
+        cfg.summary(),
         load_ms,
         opts.emulate_ggml,
         if cli.chat { "chat" } else { "raw" },
         rayon::current_num_threads()
     );
 
-    let mut engine = Engine::with_max_ctx(&model, &tok, opts, cli.ctx_size.min(cfg.context_length));
+    let mut engine = AnyCpuEngine::with_max_ctx(
+        &model,
+        &tok,
+        opts,
+        cli.ctx_size.min(cfg.context_length()),
+    );
     if !cli.chat {
         print!("{}", cli.prompt);
         let _ = io::stdout().flush();
@@ -1185,7 +1273,7 @@ fn main() {
 
     let mut formatter = ChatStreamFormatter::new(cli.hide_thinking, cli.raw_tags);
     let mut stdout = io::stdout();
-    let stats = engine.generate(&rendered_prompt, cli.max_tokens, &mut sampler, &stop, |_id, piece| {
+    let stats = engine.generate_ids(&prompt_ids, cli.max_tokens, &mut sampler, &stop, |_id, piece| {
         if cli.chat {
             let _ = formatter.push(piece, &mut stdout);
         } else {

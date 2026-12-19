@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::chat::{ChatMessage, ChatTemplate, StopCriteria};
-use crate::config::Inkling2Config;
 use crate::gguf::GgufFile;
-use crate::metal::{MetalModel, MetalState};
+use crate::metal::{AnyMetalModel, AnyMetalState};
 use crate::mmap::MmapFile;
+use crate::model::ModelConfig;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 
@@ -154,11 +154,11 @@ impl TagRouter {
     fn route<'a>(&mut self, piece: &'a str) -> RoutedPiece<'a> {
         match piece {
             "<|message_model|>" | "<|content_model_end_sampling|>" => RoutedPiece::Skip,
-            "<|content_thinking|>" => {
+            "<|content_thinking|>" | "<think>" => {
                 self.section = ApiSection::Thinking;
                 RoutedPiece::Skip
             }
-            "<|content_text|>" => {
+            "<|content_text|>" | "</think>" => {
                 self.section = ApiSection::Answer;
                 RoutedPiece::Skip
             }
@@ -273,19 +273,19 @@ fn unix_timestamp() -> u64 {
 
 pub fn run_metal_server(
     srv_cfg: &ServerConfig,
-    cfg: &Inkling2Config,
+    cfg: &ModelConfig,
     gguf: &GgufFile,
     mmap: &MmapFile,
     tok: &Tokenizer,
 ) {
     let t0 = Instant::now();
-    let model = MetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
+    let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
     let mut state = model
         .new_state_with_max_ctx(srv_cfg.max_ctx)
         .expect("MetalState alloc failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let tmpl = ChatTemplate::from_gguf(gguf).expect("Failed to load chat template");
+    let tmpl = ChatTemplate::from_gguf(gguf).ok();
     let addr = format!("{}:{}", srv_cfg.host, srv_cfg.port);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         eprintln!("Failed to bind {addr}: {e}");
@@ -293,11 +293,12 @@ pub fn run_metal_server(
     });
 
     eprintln!(
-        "Loaded {} on Metal ({}) in {:.2} ms | max_ctx={}",
-        cfg.name,
-        model.dev.name(),
+        "Loaded {} ({}) on Metal ({}) in {:.2} ms | max_ctx={}",
+        cfg.name(),
+        cfg.arch(),
+        model.dev().name(),
         load_ms,
-        state.max_ctx,
+        state.max_ctx(),
     );
     eprintln!("Listening on http://{addr}");
     eprintln!("  GET  http://{addr}/v1/models");
@@ -332,14 +333,14 @@ pub fn run_metal_server(
 
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => {
-                let body = json!({ "status": "ok", "model": cfg.name }).to_string();
+                let body = json!({ "status": "ok", "model": cfg.name(), "arch": cfg.arch() }).to_string();
                 let _ = write_json_response(&mut stream, 200, "OK", &body);
             }
             ("GET", "/v1/models") => {
                 let body = json!({
                     "object": "list",
                     "data": [{
-                        "id": cfg.name,
+                        "id": cfg.name(),
                         "object": "model",
                         "created": unix_timestamp(),
                         "owned_by": "silicon-infer"
@@ -360,7 +361,7 @@ pub fn run_metal_server(
                     &mut state,
                     &mut cached_tokens,
                     tok,
-                    &tmpl,
+                    tmpl.as_ref(),
                 );
             }
             _ => {
@@ -383,12 +384,12 @@ fn handle_chat_completions(
     body: &[u8],
     stream: &mut TcpStream,
     srv_cfg: &ServerConfig,
-    cfg: &Inkling2Config,
-    model: &MetalModel,
-    state: &mut MetalState,
+    cfg: &ModelConfig,
+    model: &AnyMetalModel,
+    state: &mut AnyMetalState,
     cached_tokens: &mut Vec<u32>,
     tok: &Tokenizer,
-    tmpl: &ChatTemplate,
+    tmpl: Option<&ChatTemplate>,
 ) {
     let parsed: ChatCompletionRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -423,29 +424,39 @@ fn handle_chat_completions(
         .map(|m| ChatMessage::new(m.role, m.content.into_text()))
         .collect();
     let effort = parsed.reasoning_effort.or(srv_cfg.default_effort);
-    let rendered = match tmpl.render(&chat_msgs, effort) {
-        Ok(s) => s,
-        Err(e) => {
-            let err = json!({
-                "error": {
-                    "message": format!("Chat template render failed: {e}"),
-                    "type": "invalid_request_error"
-                }
-            })
-            .to_string();
-            let _ = write_json_response(stream, 400, "Bad Request", &err);
-            return;
+    let rendered = match tmpl {
+        Some(t) => match t.render(&chat_msgs, effort) {
+            Ok(s) => s,
+            Err(e) => {
+                let err = json!({
+                    "error": {
+                        "message": format!("Chat template render failed: {e}"),
+                        "type": "invalid_request_error"
+                    }
+                })
+                .to_string();
+                let _ = write_json_response(stream, 400, "Bad Request", &err);
+                return;
+            }
+        },
+        None => {
+            let mut s = String::new();
+            for m in &chat_msgs {
+                s.push_str(&format!("{}: {}\n", m.role, m.content));
+            }
+            s.push_str("assistant: ");
+            s
         }
     };
 
-    let prompt_ids = tok.encode(&rendered);
-    if prompt_ids.is_empty() || prompt_ids.len() + 2 >= state.max_ctx {
+    let prompt_ids = tok.encode_prompt(&rendered, !cfg.is_inkling());
+    if prompt_ids.is_empty() || prompt_ids.len() + 2 >= state.max_ctx() {
         let err = json!({
             "error": {
                 "message": format!(
                     "Prompt length {} exceeds max_ctx ({})",
                     prompt_ids.len(),
-                    state.max_ctx
+                    state.max_ctx()
                 ),
                 "type": "invalid_request_error"
             }
@@ -459,7 +470,7 @@ fn handle_chat_completions(
         .max_completion_tokens
         .or(parsed.max_tokens)
         .unwrap_or(srv_cfg.default_max_tokens)
-        .min(state.max_ctx.saturating_sub(prompt_ids.len() + 1));
+        .min(state.max_ctx().saturating_sub(prompt_ids.len() + 1));
 
     let temp = parsed.temperature.unwrap_or(srv_cfg.default_temp);
     let rep_penalty = parsed
@@ -483,7 +494,7 @@ fn handle_chat_completions(
     let stop_strings = parsed.stop.map(StopParam::into_vec).unwrap_or_default();
     let stop = StopCriteria::default_for_tokenizer(tok, stop_strings);
     let do_stream = parsed.stream.unwrap_or(false);
-    let model_name = parsed.model.unwrap_or_else(|| cfg.name.clone());
+    let model_name = parsed.model.unwrap_or_else(|| cfg.name().to_string());
     let completion_id = format!("chatcmpl-si-{req_id}");
     let created = unix_timestamp();
 
@@ -491,7 +502,7 @@ fn handle_chat_completions(
     let prefill_slice: &[u32] = if !cached_tokens.is_empty()
         && cached_tokens.len() < prompt_ids.len()
         && prompt_ids.starts_with(cached_tokens.as_slice())
-        && state.pos == cached_tokens.len()
+        && state.pos() == cached_tokens.len()
     {
         &prompt_ids[cached_tokens.len()..]
     } else {
@@ -602,7 +613,7 @@ fn handle_chat_completions(
         }
 
         if step + 1 < max_tokens {
-            if state.pos + 1 >= state.max_ctx {
+            if state.pos() + 1 >= state.max_ctx() {
                 finish_reason = "length";
                 break;
             }

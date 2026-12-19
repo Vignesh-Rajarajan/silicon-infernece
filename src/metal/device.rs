@@ -17,6 +17,8 @@ const OPS_SRC: &str = include_str!("../../kernels/ops.metal");
 const MOE_SRC: &str = include_str!("../../kernels/moe.metal");
 const ATTN_SRC: &str = include_str!("../../kernels/attention.metal");
 const PREFILL_SRC: &str = include_str!("../../kernels/prefill.metal");
+const LLAMA_SRC: &str = include_str!("../../kernels/llama.metal");
+const QWEN35_SRC: &str = include_str!("../../kernels/qwen35.metal");
 
 pub type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
@@ -138,12 +140,69 @@ impl MetalDevice {
             "moe_reduce_topk_batch_f32",
             "prepare_qkvr_and_append_kv_batch_f32",
             "prefill_attention_f32",
+            // Standard Transformer kernels (Llama / Qwen2 / Qwen3 / Mistral)
+            "add_bias_f32",
+            "head_rmsnorm_f32",
+            "rope_f32",
+            "kv_append_f16",
+            "llama_gqa_attention_f32",
+            "swiglu_f32",
+            // Qwen 3.5 hybrid kernels
+            "qwen35_conv1d_silu_f32",
+            "qwen35_split_qkv_f32",
+            "qwen35_l2_norm_f32",
+            "qwen35_deltanet_f32",
+            "qwen35_gated_rmsnorm_f32",
+            "qwen35_split_q_gate_f32",
+            "qwen35_mul_sigmoid_gate_f32",
+            "qwen35_alpha_beta_q8_0",
+            "matvec_gu_swiglu_q4_k",
+            "matvec_gu_swiglu_q6_k",
+            "matvec_gu_swiglu_iq4_xs",
+            "matvec_gu_swiglu_iq3_xxs",
+            "matvec_gu_swiglu_iq3_s",
+            "matvec_gu_swiglu_iq2_xxs",
+            "matvec_gu_swiglu_iq2_xs",
+            "matvec_gu_swiglu_iq2_s",
+            "matvec_gu_swiglu_iq1_s",
+            "matvec_gu_swiglu_iq1_m",
         ];
         for name in fixed_names {
             self.compile_one(name)?;
         }
 
-        let types = [
+        let dense_types = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q8_0,
+            GgmlType::Q2_0,
+            GgmlType::NVFP4,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::IQ4NL,
+            GgmlType::IQ4XS,
+            GgmlType::IQ3XXS,
+            GgmlType::IQ2XXS,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2S,
+            GgmlType::IQ1S,
+            GgmlType::IQ1M,
+            GgmlType::IQ3S,
+        ];
+        for ty in dense_types {
+            self.compile_one(matvec_kernel_name(ty))?;
+            self.compile_one(gemm_kernel_name(ty))?;
+        }
+
+        let moe_types = [
             GgmlType::F32,
             GgmlType::F16,
             GgmlType::BF16,
@@ -160,11 +219,9 @@ impl MetalDevice {
             GgmlType::IQ2S,
             GgmlType::IQ1S,
         ];
-        for ty in types {
-            self.compile_one(matvec_kernel_name(ty))?;
+        for ty in moe_types {
             self.compile_one(moe_gate_up_kernel_name(ty))?;
             self.compile_one(moe_down_kernel_name(ty))?;
-            self.compile_one(gemm_kernel_name(ty))?;
             self.compile_one(moe_gate_up_grp_kernel_name(ty))?;
             self.compile_one(moe_down_grp_kernel_name(ty))?;
         }
@@ -208,7 +265,14 @@ fn load_library(
 
     // Fallback: compile concatenated Metal source at runtime via Metal's JIT compiler.
     let mut full_src = String::with_capacity(
-        DEQUANT_SRC.len() + OPS_SRC.len() + MOE_SRC.len() + ATTN_SRC.len() + PREFILL_SRC.len() + 80,
+        DEQUANT_SRC.len()
+            + OPS_SRC.len()
+            + MOE_SRC.len()
+            + ATTN_SRC.len()
+            + PREFILL_SRC.len()
+            + LLAMA_SRC.len()
+            + QWEN35_SRC.len()
+            + 96,
     );
     full_src.push_str(DEQUANT_SRC);
     full_src.push('\n');
@@ -219,6 +283,10 @@ fn load_library(
     full_src.push_str(ATTN_SRC);
     full_src.push('\n');
     full_src.push_str(PREFILL_SRC);
+    full_src.push('\n');
+    full_src.push_str(LLAMA_SRC);
+    full_src.push('\n');
+    full_src.push_str(QWEN35_SRC);
 
     let ns_src = NSString::from_str(&full_src);
     device
@@ -236,19 +304,69 @@ pub fn matvec_kernel_name(ty: GgmlType) -> &'static str {
         GgmlType::F32 => "matvec_f32",
         GgmlType::F16 => "matvec_f16",
         GgmlType::BF16 => "matvec_bf16",
+        GgmlType::Q4_0 => "matvec_q4_0",
+        GgmlType::Q4_1 => "matvec_q4_1",
+        GgmlType::Q5_0 => "matvec_q5_0",
+        GgmlType::Q5_1 => "matvec_q5_1",
         GgmlType::Q8_0 => "matvec_q8_0",
         GgmlType::Q2_0 => "matvec_q2_0",
         GgmlType::NVFP4 => "matvec_nvfp4",
+        GgmlType::Q2K => "matvec_q2_k",
+        GgmlType::Q3K => "matvec_q3_k",
         GgmlType::Q4K => "matvec_q4_k",
         GgmlType::Q5K => "matvec_q5_k",
         GgmlType::Q6K => "matvec_q6_k",
+        GgmlType::IQ4NL => "matvec_iq4_nl",
         GgmlType::IQ4XS => "matvec_iq4_xs",
         GgmlType::IQ3XXS => "matvec_iq3_xxs",
         GgmlType::IQ2XXS => "matvec_iq2_xxs",
         GgmlType::IQ2XS => "matvec_iq2_xs",
         GgmlType::IQ2S => "matvec_iq2_s",
         GgmlType::IQ1S => "matvec_iq1_s",
+        GgmlType::IQ1M => "matvec_iq1_m",
+        GgmlType::IQ3S => "matvec_iq3_s",
         other => panic!("Unsupported Metal matvec GgmlType: {other:?}"),
+    }
+}
+
+/// Optional fused gate+up+SwiGLU decode kernel name for matching `ffn_gate`/`ffn_up` types.
+pub fn matvec_gu_swiglu_kernel_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q4K => "matvec_gu_swiglu_q4_k",
+        GgmlType::Q6K => "matvec_gu_swiglu_q6_k",
+        GgmlType::IQ4XS => "matvec_gu_swiglu_iq4_xs",
+        GgmlType::IQ3XXS => "matvec_gu_swiglu_iq3_xxs",
+        GgmlType::IQ3S => "matvec_gu_swiglu_iq3_s",
+        GgmlType::IQ2XXS => "matvec_gu_swiglu_iq2_xxs",
+        GgmlType::IQ2XS => "matvec_gu_swiglu_iq2_xs",
+        GgmlType::IQ2S => "matvec_gu_swiglu_iq2_s",
+        GgmlType::IQ1S => "matvec_gu_swiglu_iq1_s",
+        GgmlType::IQ1M => "matvec_gu_swiglu_iq1_m",
+        _ => return None,
+    })
+}
+
+/// Number of output rows computed per 128-thread threadgroup by `matvec_*` kernels.
+pub fn matvec_rows_per_tg(ty: GgmlType) -> usize {
+    if matches!(
+        ty,
+        GgmlType::Q8_0
+            | GgmlType::Q2K
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::IQ4XS
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ3S
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::IQ1S
+            | GgmlType::IQ1M
+    ) {
+        16
+    } else {
+        8
     }
 }
 
@@ -299,18 +417,27 @@ pub fn gemm_kernel_name(ty: GgmlType) -> &'static str {
         GgmlType::F32 => "gemm_f32",
         GgmlType::F16 => "gemm_f16",
         GgmlType::BF16 => "gemm_bf16",
+        GgmlType::Q4_0 => "gemm_q4_0",
+        GgmlType::Q4_1 => "gemm_q4_1",
+        GgmlType::Q5_0 => "gemm_q5_0",
+        GgmlType::Q5_1 => "gemm_q5_1",
         GgmlType::Q8_0 => "gemm_q8_0",
         GgmlType::Q2_0 => "gemm_q2_0",
         GgmlType::NVFP4 => "gemm_nvfp4",
+        GgmlType::Q2K => "gemm_q2_k",
+        GgmlType::Q3K => "gemm_q3_k",
         GgmlType::Q4K => "gemm_q4_k",
         GgmlType::Q5K => "gemm_q5_k",
         GgmlType::Q6K => "gemm_q6_k",
+        GgmlType::IQ4NL => "gemm_iq4_nl",
         GgmlType::IQ4XS => "gemm_iq4_xs",
         GgmlType::IQ3XXS => "gemm_iq3_xxs",
         GgmlType::IQ2XXS => "gemm_iq2_xxs",
         GgmlType::IQ2XS => "gemm_iq2_xs",
         GgmlType::IQ2S => "gemm_iq2_s",
         GgmlType::IQ1S => "gemm_iq1_s",
+        GgmlType::IQ1M => "gemm_iq1_m",
+        GgmlType::IQ3S => "gemm_iq3_s",
         other => panic!("Unsupported Metal gemm GgmlType: {other:?}"),
     }
 }

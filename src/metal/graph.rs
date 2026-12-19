@@ -1423,14 +1423,7 @@ impl<'a> MetalModel<'a> {
             enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 3);
             set_bytes(enc, &p, 4);
         }
-        let rows_per_tg = if matches!(
-            w.ty,
-            GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ4XS
-        ) {
-            16
-        } else {
-            8
-        };
+        let rows_per_tg = crate::metal::device::matvec_rows_per_tg(w.ty);
         let n_tg = n_out.div_ceil(rows_per_tg);
         enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(n_tg), size1d(128));
     }
