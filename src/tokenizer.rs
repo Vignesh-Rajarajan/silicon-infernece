@@ -93,6 +93,7 @@ impl Tokenizer {
                 .unwrap_or(false);
             let is_angle_special =
                 (tok.starts_with("<|") && tok.ends_with("|>") && tok.len() >= 5)
+                    || (tok.starts_with("<SPECIAL_") && tok.ends_with('>'))
                     || matches!(
                         tok.as_str(),
                         "<s>" | "</s>" | "[INST]" | "[/INST]" | "<think>" | "</think>"
@@ -188,6 +189,12 @@ impl Tokenizer {
             }
         }
         ids
+    }
+
+    /// Encodes UTF-8 text as ordinary tokens, without treating control/special strings as atomic IDs.
+    /// Used for untrusted decision-model `state` / `question` content.
+    pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
+        self.encode_plain(text, true)
     }
 
     /// Encodes UTF-8 text into token IDs, matching special/control tokens as single atomic IDs

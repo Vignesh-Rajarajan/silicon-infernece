@@ -2,24 +2,37 @@
 
 A from-scratch Rust + Apple Metal GGUF inference engine built for **Apple Silicon** (developed and tuned on a **16 GB MacBook Air M2**), with zero C++/llama.cpp runtime dependencies.
 
-It ships with a zero-copy `mmap` GGUF loader, **22 GGML quantization kernels** (CPU integer `vec_dot` + Metal SIMD-group / `simdgroup_half8x8` MMA), GPT-2 BPE & SentencePiece tokenizers, an interactive multi-turn REPL, a local OpenAI-compatible HTTP/SSE server, and parity tooling against `llama.cpp`. It natively runs both **`inkling2_loop`** (**Inkling-2-Mini**, 26.4B MoE) and standard open Transformer GGUFs (**Llama 2/3, Qwen 2/2.5/3, Mistral, SmolLM, Phi-3**) with automatic architecture detection from GGUF metadata.
+It ships with a zero-copy `mmap` GGUF loader, **24 GGML quantization kernels** (CPU integer `vec_dot` + Metal SIMD-group / `simdgroup_half8x8` MMA), GPT-2 BPE & SentencePiece tokenizers, an interactive multi-turn REPL, a local OpenAI-compatible HTTP/SSE server, single-pass `--decide` scoring, and parity tooling against `llama.cpp`. It auto-detects architectures from GGUF metadata across **`inkling2_loop`**, **`qwen35`**, bidirectional **`mistral3`** decision models, and standard open Transformers (**Llama 2/3, Qwen 2/2.5/3, Mistral, SmolLM, Phi-3**).
 
-> For the deep-dive engineering notebook—how we debugged the graph, hit 32/32 greedy parity, and profiled our way from `0.19 tok/s` to `16+ tok/s` decode and `46+ tok/s` prefill—see [`LEARNINGS.md`](LEARNINGS.md).
+> For the deep-dive engineering notebook—how we debugged each architecture, hit exact parity against `llama.cpp`, and tuned Metal kernels across Inkling-2, Qwen3.8-27B, and Nemotron 3.5 Decision 8B—see [`LEARNINGS.md`](LEARNINGS.md).
 
 ---
 
-## Performance (Apple M2 MacBook Air, 16 GB, 100 GB/s Unified Memory)
+## Supported models
 
-Measured on Inkling-2-Mini (`UD-IQ1_S`, 7.23 GiB):
-
-| Path | Speed | Notes |
+| model | weights | notes |
 |---|---|---|
-| **CPU (8 threads, `--emu`)** | `~2.0–2.5 tok/s` | Row-parallel `rayon` + GGML-exact integer `vec_dot` (`Q8_K` / `Q8_0`) |
-| **Metal Decode (1-cmd-buffer)** | **`~16.2–16.6 tok/s`** | `~57–60 ms/tok` GPU, `~41 GB/s` sustained (~41% of M2 Air peak), F16 KV cache |
-| **Metal Prefill (64-tok chunk)** | **`~46.5–46.9 tok/s`** | `simdgroup_half8x8` 16×64 GEMM + zero-atomic GPU expert-grouped MoE |
-| **Parity vs. `llama.cpp` / CPU** | **32/32 greedy match** | `min_node_cos > 0.9999` across all 48 visits, `logits_cos = 1.000000` |
+| `Inkling-2-Mini` (`inkling2_loop`, 26.4B MoE) | `UD-IQ1_S` (7.23 GiB — `IQ1_S`/`Q2_0` experts, `Q6_K`/`Q8_0` attn, `BF16` sinks) | 48-visit looped-core MoE (8 of 128 experts), block depth-residual attention, NoPE short-convs + sinks, F16 ring/global KV, `<\|content_thinking\|>` reasoning |
+| `Qwen3.8-27B` (`qwen35`, 27B hybrid SSM) | `UD-IQ2_S` (7.8 GiB — `IQ1_M`/`IQ2_XXS`/`IQ3_S` dense, `Q4_K` LM head) | 64 layers (48 Gated DeltaNet SSM with fixed 144 MB state + 16 gated full-attention layers), partial NeoX/MRoPE, `<think>` reasoning |
+| `NVIDIA-Nemotron-3.5-Decision-8B` (`mistral3`, 8B) | `Q5_K_M` (6.06 GiB — `Q5_K`, `Q6_K`, `F32`) | bidirectional (`causal = false`) 34-layer Transformer, YaRN RoPE (16×, 131k ctx) + Q temp scaling, single-pass `--decide` readout at `<SPECIAL_100>` with `<SPECIAL_101>` state separator |
+| Standard Transformers (`llama`, `qwen2`, `qwen3`, `mistral`, `smollm`, `phi3`) | Any of 24 GGML quant formats (`F32`..`IQ1_S`, `NVFP4`) | Normal & NeoX RoPE, GQA, SwiGLU, Q/K/V biases, per-head Q/K RMSNorm, sliding window, tied embeddings, GPT-2 BPE & SentencePiece |
 
-> **First-commit warmup note:** On the very first GPU commit in a process, macOS wires the ~473,000 16 KB pages of the zero-copy 7.23 GiB `mmap` buffer (~7–12 s one-time cost). In `--repl` and `--serve` modes this is paid once at startup; every subsequent turn runs at full GPU speed.
+## Performance
+
+Measured on one **16 GB Apple M2 MacBook Air** (100 GB/s unified memory, F16 KV cache, zero-copy `mmap` Metal backend).
+
+| | Inkling-2-Mini (`UD-IQ1_S`) | Qwen3.8-27B (`UD-IQ2_S`) | Nemotron-3.5-Decision-8B (`Q5_K_M`) |
+|---|---|---|---|
+| model size on disk (`mmap` zero-copy) | `7.23 GiB` | `7.8 GiB` | `6.06 GiB` |
+| active weights read per decode token | `~2.4 GB` (8/128 experts) | `~8.0 GB` (dense) | single-pass bidirectional (`--decide`) |
+| Metal decode (1-cmd-buffer, warm) | **`16.72 tok/s`** (`59.8 ms/tok`) | **`4.49 tok/s`** (`222.6 ms/tok`) | N/A (single-pass readout) |
+| sustained memory bandwidth | `40.1 GB/s` (~40% M2 peak) | `36.0 GB/s` (~36% M2 peak) | — |
+| Metal prefill / bidirectional pass (GPU) | **`46.5 tok/s`** (64-tok chunk) / `0.70 s` (25 tok) | **`10.2 tok/s`** (`2.54 s`, 26 tok) | **`3.21 s`** GPU (141-tok `--decide`, ~43.9 tok/s) |
+| cold first-commit wall TTFT (`mmap` wiring) | `~7.9 s` (25 tok) | `~10.5 s` (26 tok) | `~8.7–9.3 s` (141 tok) |
+| CPU (8 threads, `--emu` integer `vec_dot`) | `~2.46 tok/s` | — | supported (`--backend cpu --decide`) |
+| parity vs. CPU / `llama.cpp` | **32/32 greedy**, `logits_cos = 1.000000` | **4/4 greedy**, `logits_cos = 1.000000` | **141/141 tok**, `logits_cos = 1.000000`, `~1e-6` prob vs `libllama` |
+
+> **First-commit warmup note:** On the very first GPU commit in a process, macOS wires the 16 KB pages of the zero-copy `mmap` buffer into GPU page tables (~6–10 s one-time cost). In `--repl` and `--serve` modes this is paid once at startup; every subsequent turn runs at full GPU speed.
 
 ---
 
@@ -29,7 +42,7 @@ Measured on Inkling-2-Mini (`UD-IQ1_S`, 7.23 GiB):
 - **macOS on Apple Silicon** (M1/M2/M3/M4) for `--backend metal`
   - Works with Xcode Command Line Tools alone: `build.rs` tries AOT `xcrun metal` compilation first and falls back seamlessly to runtime `newLibraryWithSource` (~150 ms).
   - CPU execution (`--backend cpu`) builds and runs on any platform.
-- A supported GGUF model file (`inkling2_loop`, `llama`, `qwen2`, `qwen3`, `qwen35`, `mistral`, `smollm`, or `phi3`).
+- A supported GGUF model file (`inkling2_loop`, `llama`, `qwen2`, `qwen3`, `qwen35`, `mistral`, `mistral3`, `smollm`, or `phi3`).
 
 ---
 
@@ -117,6 +130,18 @@ cargo run --release -- --backend metal --chat --effort 0.0 -n 512 "What is the c
 
 # CPU execution with GGML-exact integer kernels
 cargo run --release -- --backend cpu --emu --greedy -n 32 "The capital of France is"
+```
+
+#### Single-pass decision scoring (`--decide`)
+Auto-enabled for decision checkpoints (e.g. `NVIDIA-Nemotron-3.5-Decision-8B`) unless `--raw` is passed:
+
+```bash
+cargo run --release -- \
+  -m /path/to/NVIDIA-Nemotron-3.5-Decision-8B-Q5_K_M.gguf \
+  --backend metal --decide \
+  --state "The capital of France is Paris." \
+  --question "What is the capital of France?" \
+  --options "Paris,London,Berlin" --json
 ```
 
 #### Parity check, benchmarking & GPU profiling
@@ -239,7 +264,7 @@ cargo run --release --example tensor_types -- /path/to/model.gguf
   - `qwen2` (Qwen 2 / 2.5 — NeoX RoPE + Q/K/V biases + sliding window)
   - `qwen3` (Qwen 3 dense — NeoX RoPE + per-head Q/K RMSNorm + non-square `head_dim` + `<think>` tag formatting)
   - `qwen35` (Qwen 3.5 hybrid — Gated DeltaNet layers plus gated full attention, partial NeoX RoPE)
-  - `mistral`, `smollm`, `phi3`
+  - `mistral`, `mistral3` (including bidirectional `causal = false`, YaRN RoPE, Q temperature scaling, and NVIDIA Nemotron `--decide`), `smollm`, `phi3`
 
 **Supported GGML quantization formats (24 formats on both CPU & Metal decode + batched GEMM prefill):**
 `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_0`, `NVFP4`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`.

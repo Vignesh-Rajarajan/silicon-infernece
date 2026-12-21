@@ -1,6 +1,6 @@
 //! Model architectures:
 //! - `inkling`: Inkling-2-Mini (`inkling2_loop`) looped MoE architecture
-//! - `llama`: Standard RoPE + GQA + SwiGLU Transformers (`llama`, `qwen2`, `qwen3`, `mistral`, `smollm`, `phi3`)
+//! - `llama`: Standard RoPE + GQA + SwiGLU Transformers (`llama`, `qwen2`, `qwen3`, `mistral`, `mistral3`, `smollm`, `phi3`)
 //! - Unified dispatch (`ModelConfig`, `CpuModel`, `CpuState`) auto-selected from GGUF `general.architecture`
 
 pub mod inkling;
@@ -71,6 +71,27 @@ impl ModelConfig {
         matches!(self, Self::Inkling2(_))
     }
 
+    pub fn is_causal(&self) -> bool {
+        match self {
+            Self::Llama(c) => c.is_causal,
+            _ => true,
+        }
+    }
+
+    pub fn is_decision(&self) -> bool {
+        match self {
+            Self::Llama(c) => c.is_decision(),
+            _ => false,
+        }
+    }
+
+    pub fn llama(&self) -> Option<&LlamaConfig> {
+        match self {
+            Self::Llama(c) => Some(c),
+            _ => None,
+        }
+    }
+
     pub fn context_length(&self) -> usize {
         match self {
             Self::Inkling2(c) => c.context_length,
@@ -108,7 +129,7 @@ impl ModelConfig {
                 c.context_length
             ),
             Self::Llama(c) => format!(
-                "{} | d={} layers={} heads={}/{} hd={} ffn={} rope={}({:.0}) vocab={} ctx={}",
+                "{} | d={} layers={} heads={}/{} hd={} ffn={} rope={}({:.0}{}) vocab={} ctx={} attn={}",
                 c.arch,
                 c.embedding_length,
                 c.block_count,
@@ -118,8 +139,13 @@ impl ModelConfig {
                 c.feed_forward_length,
                 if c.rope_neox { "neox" } else { "norm" },
                 c.rope_freq_base,
+                match c.yarn() {
+                    Some(y) => format!(" yarn/{:.0}", y.factor),
+                    None => String::new(),
+                },
                 c.vocab_size,
-                c.context_length
+                c.context_length,
+                if c.is_causal { "causal" } else { "bidirectional" }
             ),
             Self::Qwen35(c) => format!(
                 "qwen35 | d={} layers={} (interval={}) heads={}/{} hd={} ssm={}x{} ffn={} vocab={} ctx={}",
@@ -207,6 +233,26 @@ impl<'a> CpuModel<'a> {
                 m.forward_token(token_id, s, compute_logits, opts, trace)
             }
             _ => panic!("CpuModel and CpuState architecture mismatch"),
+        }
+    }
+
+    pub fn is_causal(&self) -> bool {
+        match self {
+            Self::Llama(m) => m.cfg.is_causal,
+            _ => true,
+        }
+    }
+
+    /// Full-sequence bidirectional forward for non-causal Llama/Mistral3 models.
+    pub fn forward_sequence(
+        &self,
+        tokens: &[u32],
+        opts: ForwardOpts,
+        trace: Option<&mut dyn FnMut(&str, usize, &[f32])>,
+    ) -> Vec<f32> {
+        match self {
+            Self::Llama(m) => m.forward_sequence(tokens, opts, trace),
+            _ => panic!("forward_sequence is only implemented for non-causal Llama/Mistral3 models"),
         }
     }
 }

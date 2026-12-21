@@ -89,6 +89,30 @@ impl<'a> AnyMetalModel<'a> {
         matches!(self, Self::Inkling2(_))
     }
 
+    pub fn is_causal(&self) -> bool {
+        match self {
+            Self::Llama(m) => m.cfg.is_causal,
+            _ => true,
+        }
+    }
+
+    pub fn forward_bidirectional_traced<F>(
+        &self,
+        tokens: &[u32],
+        state: &mut AnyMetalState,
+        on_node: F,
+    ) -> Vec<f32>
+    where
+        F: FnMut(&str, usize, &[f32]),
+    {
+        match (self, state) {
+            (Self::Llama(m), AnyMetalState::Llama(s)) => {
+                m.forward_bidirectional_traced(tokens, s, on_node)
+            }
+            _ => panic!("forward_bidirectional_traced requires a Llama/Mistral3 Metal model"),
+        }
+    }
+
     pub fn model_name(&self) -> &str {
         match self {
             Self::Inkling2(m) => &m.cfg.name,

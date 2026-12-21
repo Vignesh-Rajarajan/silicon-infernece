@@ -1,13 +1,16 @@
-//! Standard Decoder-Only Transformer architecture (`llama`, `qwen2`, `qwen3`, `mistral`, `smollm`, `phi3`).
+//! Standard Decoder-Only Transformer architecture (`llama`, `qwen2`, `qwen3`, `mistral`, `mistral3`, `smollm`, `phi3`).
 //!
 //! Supports:
 //! - Grouped-Query Attention (GQA) with optional sliding window
-//! - Both RoPE conventions: interleaved NORM (`llama` / `mistral` / `smollm`) and half-split NEOX
+//! - Both RoPE conventions: interleaved NORM (`llama` / `mistral` / `mistral3` / `smollm`) and half-split NEOX
 //!   (`qwen2` / `qwen3` / `phi3`), plus optional `rope_freqs.weight` scaling factors and partial `rope_dim`
+//! - YaRN RoPE scaling (`rope.scaling.type = yarn`) and Mistral3 attention temperature scaling
+//! - Bidirectional (non-causal) attention when `{arch}.attention.causal = false`
 //! - Optional Q/K/V biases (`blk.{l}.attn_{q,k,v}.bias` — Qwen 2 / 2.5)
 //! - Optional per-head Q/K RMSNorm (`blk.{l}.attn_{q,k}_norm.weight` — Qwen 3)
 //! - SwiGLU feed-forward network (`ffn_gate`, `ffn_up`, `ffn_down`)
 //! - Optional tied embeddings (falls back to `token_embd.weight` when `output.weight` is absent)
+//! - NVIDIA Nemotron decision metadata (`{arch}.decision.*`) for single-pass `--decide` scoring
 
 use std::io;
 
@@ -20,8 +23,44 @@ use crate::quant;
 
 /// Architectures supported by the standard RoPE + GQA + SwiGLU transformer backend.
 pub const SUPPORTED_LLAMA_ARCHS: &[&str] = &[
-    "llama", "qwen2", "qwen3", "mistral", "smollm", "phi3",
+    "llama", "qwen2", "qwen3", "mistral", "mistral3", "smollm", "phi3",
 ];
+
+/// YaRN RoPE scaling parameters matching `llama.cpp` / ggml (`ext_factor = 1` when enabled).
+#[derive(Debug, Clone, Copy)]
+pub struct YarnRope {
+    pub factor: f32,
+    pub freq_scale: f32,
+    pub orig_ctx: usize,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub log_mult: f32,
+    pub ext_factor: f32,
+    pub attn_factor: f32,
+    pub corr_dim0: f32,
+    pub corr_dim1: f32,
+}
+
+/// RoPE context-extension mode parsed from `{arch}.rope.scaling.*`.
+#[derive(Debug, Clone, Copy)]
+pub enum RopeScaling {
+    None,
+    Yarn(YarnRope),
+}
+
+/// NVIDIA Nemotron decision-model metadata (`{arch}.decision.*` + systemone template).
+#[derive(Debug, Clone)]
+pub struct DecisionConfig {
+    pub decision_type: String,
+    pub mask_token_id: u32,
+    pub state_end_token_id: u32,
+    pub labels: Vec<String>,
+    pub label_token_ids: Vec<u32>,
+    pub temp_choice: f32,
+    pub temp_score: f32,
+    pub temp_noul: f32,
+    pub systemone_template: String,
+}
 
 /// Architecture hyperparameters parsed from GGUF metadata for standard Transformer models.
 #[derive(Debug, Clone)]
@@ -43,6 +82,14 @@ pub struct LlamaConfig {
     pub rope_neox: bool,
     /// `0` = full causal attention; `> 0` = sliding window size.
     pub sliding_window: usize,
+    /// `false` for bidirectional / non-causal models (`mistral3.attention.causal = false`).
+    pub is_causal: bool,
+    pub rope_scaling: RopeScaling,
+    /// Mistral3 / Llama-4 attention temperature scale (`0` = disabled).
+    pub attn_temp_scale: f32,
+    /// Floor used by attention temperature scaling (`rope.scaling.original_context_length`).
+    pub attn_temp_floor: usize,
+    pub decision: Option<DecisionConfig>,
 }
 
 impl LlamaConfig {
@@ -91,6 +138,17 @@ impl LlamaConfig {
             let k = format!("{arch}.{suffix}");
             gguf.metadata.get(&k).and_then(|v| v.as_f32())
         };
+        let get_opt_bool = |suffix: &str| -> Option<bool> {
+            let k = format!("{arch}.{suffix}");
+            gguf.metadata.get(&k).and_then(|v| v.as_bool())
+        };
+        let get_opt_str = |suffix: &str| -> Option<String> {
+            let k = format!("{arch}.{suffix}");
+            gguf.metadata
+                .get(&k)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        };
 
         let name = gguf
             .metadata
@@ -138,6 +196,51 @@ impl LlamaConfig {
         let rope_dim = get_opt_u("rope.dimension_count").unwrap_or(head_dim);
         let rope_neox = matches!(arch.as_str(), "qwen2" | "qwen3" | "phi3");
         let sliding_window = get_opt_u("attention.sliding_window").unwrap_or(0);
+        let is_causal = get_opt_bool("attention.causal").unwrap_or(true);
+        let attn_temp_scale = get_opt_f("attention.temperature_scale").unwrap_or(0.0);
+        let orig_ctx = get_opt_u("rope.scaling.original_context_length").unwrap_or(context_length);
+        let attn_temp_floor = if attn_temp_scale != 0.0 {
+            orig_ctx.max(1)
+        } else {
+            orig_ctx
+        };
+
+        let rope_scaling = match get_opt_str("rope.scaling.type").as_deref() {
+            Some("yarn") => {
+                let factor = get_opt_f("rope.scaling.factor").unwrap_or(1.0).max(1e-6);
+                let freq_scale = 1.0 / factor;
+                let beta_fast = get_opt_f("rope.scaling.yarn_beta_fast").unwrap_or(32.0);
+                let beta_slow = get_opt_f("rope.scaling.yarn_beta_slow").unwrap_or(1.0);
+                let log_mult = get_opt_f("rope.scaling.yarn_log_multiplier").unwrap_or(0.0);
+                let yarn_attn_factor_kv = get_opt_f("rope.scaling.yarn_attn_factor");
+                let ext_factor = get_opt_f("rope.scaling.yarn_ext_factor").unwrap_or(1.0);
+                let attn_factor = yarn_attn_factor_kv.unwrap_or_else(|| {
+                    llama_yarn_attn_factor(factor, log_mult)
+                });
+                let (corr_dim0, corr_dim1) = yarn_corr_dims(
+                    rope_dim,
+                    orig_ctx,
+                    rope_freq_base,
+                    beta_fast,
+                    beta_slow,
+                );
+                RopeScaling::Yarn(YarnRope {
+                    factor,
+                    freq_scale,
+                    orig_ctx,
+                    beta_fast,
+                    beta_slow,
+                    log_mult,
+                    ext_factor,
+                    attn_factor,
+                    corr_dim0,
+                    corr_dim1,
+                })
+            }
+            _ => RopeScaling::None,
+        };
+
+        let decision = parse_decision_config(gguf, &arch)?;
 
         Ok(Self {
             arch,
@@ -155,6 +258,11 @@ impl LlamaConfig {
             rope_dim,
             rope_neox,
             sliding_window,
+            is_causal,
+            rope_scaling,
+            attn_temp_scale,
+            attn_temp_floor,
+            decision,
         })
     }
 
@@ -165,6 +273,156 @@ impl LlamaConfig {
     pub fn kv_dim(&self) -> usize {
         self.head_count_kv * self.head_dim
     }
+
+    pub fn is_decision(&self) -> bool {
+        self.decision.is_some()
+    }
+
+    pub fn yarn(&self) -> Option<&YarnRope> {
+        match &self.rope_scaling {
+            RopeScaling::Yarn(y) => Some(y),
+            RopeScaling::None => None,
+        }
+    }
+
+    /// llama.cpp Mistral3 / Llama-4 attention temperature: `1` until `pos >= floor`.
+    pub fn attn_temp_at(&self, pos: usize) -> f32 {
+        if self.attn_temp_scale == 0.0 || self.attn_temp_floor == 0 {
+            return 1.0;
+        }
+        let floor = self.attn_temp_floor as f32;
+        ((pos as f32 / floor).floor() + 1.0).ln() * self.attn_temp_scale + 1.0
+    }
+}
+
+fn yarn_corr_dim(n_dims: usize, n_ctx_orig: usize, n_rot: f32, base: f32) -> f32 {
+    (n_dims as f32) * (n_ctx_orig as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln()
+        / (2.0 * base.ln())
+}
+
+fn yarn_corr_dims(
+    n_dims: usize,
+    n_ctx_orig: usize,
+    freq_base: f32,
+    beta_fast: f32,
+    beta_slow: f32,
+) -> (f32, f32) {
+    let start = yarn_corr_dim(n_dims, n_ctx_orig, beta_fast, freq_base).floor();
+    let end = yarn_corr_dim(n_dims, n_ctx_orig, beta_slow, freq_base).ceil();
+    (start.max(0.0), end.min((n_dims.saturating_sub(1)) as f32))
+}
+
+fn yarn_get_mscale(scale: f32, mscale: f32) -> f32 {
+    if scale <= 1.0 {
+        1.0
+    } else {
+        0.1 * mscale * scale.ln() + 1.0
+    }
+}
+
+/// Matches `llama.cpp` `llama_context` YaRN attn-factor setup, including the ggml mscale cancel.
+fn llama_yarn_attn_factor(factor: f32, yarn_log_mul: f32) -> f32 {
+    let mut attn = if yarn_log_mul != 0.0 {
+        yarn_get_mscale(factor, 1.0) / yarn_get_mscale(factor, yarn_log_mul)
+    } else {
+        yarn_get_mscale(factor, 1.0)
+    };
+    attn *= 1.0 / (1.0 + 0.1 * factor.ln());
+    attn
+}
+
+fn parse_decision_config(gguf: &GgufFile, arch: &str) -> io::Result<Option<DecisionConfig>> {
+    let type_key = format!("{arch}.decision.type");
+    let Some(decision_type) = gguf
+        .metadata
+        .get(&type_key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+    else {
+        return Ok(None);
+    };
+
+    let labels = gguf
+        .metadata
+        .get(&format!("{arch}.decision.labels"))
+        .and_then(|v| v.as_str_vec())
+        .unwrap_or_default();
+    if labels.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Decision model is missing {arch}.decision.labels"),
+        ));
+    }
+
+    let tokens = match gguf.metadata.get("tokenizer.ggml.tokens") {
+        Some(MetadataValue::Array(arr)) => arr,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Decision model requires tokenizer.ggml.tokens to resolve label IDs",
+            ));
+        }
+    };
+    let mut token_to_id = std::collections::HashMap::with_capacity(tokens.len());
+    for (i, tok) in tokens.iter().enumerate() {
+        if let Some(s) = tok.as_str() {
+            token_to_id.insert(s.to_string(), i as u32);
+        }
+    }
+    let mut label_token_ids = Vec::with_capacity(labels.len());
+    for lab in &labels {
+        let id = token_to_id.get(lab).copied().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Decision label '{lab}' is not a single tokenizer vocabulary entry"),
+            )
+        })?;
+        label_token_ids.push(id);
+    }
+
+    let mask_token_id = gguf
+        .metadata
+        .get("tokenizer.ggml.mask_token_id")
+        .and_then(|v| v.as_u32())
+        .unwrap_or(100);
+    let state_end_token_id = gguf
+        .metadata
+        .get(&format!("{arch}.decision.state_end_token_id"))
+        .and_then(|v| v.as_u32())
+        .unwrap_or(101);
+    let temp_choice = gguf
+        .metadata
+        .get(&format!("{arch}.decision.temperature.choice"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1.0);
+    let temp_score = gguf
+        .metadata
+        .get(&format!("{arch}.decision.temperature.score"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1.0);
+    let temp_noul = gguf
+        .metadata
+        .get(&format!("{arch}.decision.temperature.noul"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1.0);
+    let systemone_template = gguf
+        .metadata
+        .get("tokenizer.chat_template.systemone")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    Ok(Some(DecisionConfig {
+        decision_type,
+        mask_token_id,
+        state_end_token_id,
+        labels,
+        label_token_ids,
+        temp_choice,
+        temp_score,
+        temp_noul,
+        systemone_template,
+    }))
 }
 
 /// Mutable CPU KV cache state for a standard Transformer sequence.
@@ -401,25 +659,22 @@ impl<'a> LlamaModel<'a> {
                 apply_head_rmsnorm(&mut k, n_kv_heads, hd, kn, cfg.rms_norm_eps);
             }
 
-            // 4. RoPE on Q and K
+            // 4. RoPE on Q and K (+ optional Mistral3 Q temperature scale)
             apply_rope(
                 &mut q,
                 n_heads,
                 hd,
-                cfg.rope_dim,
+                cfg,
                 pos,
-                cfg.rope_freq_base,
-                cfg.rope_neox,
                 self.rope_freqs.as_deref(),
             );
+            apply_attn_temp(&mut q, cfg.attn_temp_at(pos));
             apply_rope(
                 &mut k,
                 n_kv_heads,
                 hd,
-                cfg.rope_dim,
+                cfg,
                 pos,
-                cfg.rope_freq_base,
-                cfg.rope_neox,
                 self.rope_freqs.as_deref(),
             );
 
@@ -550,6 +805,214 @@ impl<'a> LlamaModel<'a> {
         );
         logits
     }
+
+    /// Layer-first bidirectional forward over the full token sequence.
+    ///
+    /// Used when `cfg.is_causal == false`. Every query attends to keys `0..T`. Only the final
+    /// token (`tokens[T-1]`, typically `<SPECIAL_100>`) is unembedded.
+    pub fn forward_sequence(
+        &self,
+        tokens: &[u32],
+        opts: ForwardOpts,
+        mut trace: Option<&mut dyn FnMut(&str, usize, &[f32])>,
+    ) -> Vec<f32> {
+        assert!(!tokens.is_empty(), "forward_sequence requires at least 1 token");
+        let cfg = &self.cfg;
+        let t_len = tokens.len();
+        let d = cfg.embedding_length;
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let ffn_dim = cfg.feed_forward_length;
+        let n_heads = cfg.head_count;
+        let n_kv_heads = cfg.head_count_kv;
+        let hd = cfg.head_dim;
+        let emu = opts.emulate_ggml;
+        let last = t_len - 1;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let mut x = vec![0.0f32; t_len * d];
+        for (t, &tid) in tokens.iter().enumerate() {
+            quant::read_row_f32(
+                self.token_embd.ty,
+                self.token_embd.bytes,
+                d,
+                tid as usize,
+                &mut x[t * d..(t + 1) * d],
+            );
+        }
+        if let Some(cb) = trace.as_mut() {
+            cb("embd", 0, &x[last * d..(last + 1) * d]);
+        }
+
+        let mut x_norm = vec![0.0f32; d];
+        let mut q_all = vec![0.0f32; t_len * q_dim];
+        let mut k = vec![0.0f32; kv_dim];
+        let mut v = vec![0.0f32; kv_dim];
+        let mut kv_k = vec![0.0f32; t_len * kv_dim];
+        let mut kv_v = vec![0.0f32; t_len * kv_dim];
+        let mut attn_heads = vec![0.0f32; q_dim];
+        let mut attn_out = vec![0.0f32; d];
+        let mut gate = vec![0.0f32; ffn_dim];
+        let mut up = vec![0.0f32; ffn_dim];
+        let mut ffn_out = vec![0.0f32; d];
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            // Pass A: project K/V for every token and fill the layer KV cache.
+            for t in 0..t_len {
+                let xt = &x[t * d..(t + 1) * d];
+                rmsnorm(&mut x_norm, xt, &layer.attn_norm, cfg.rms_norm_eps);
+                let qt = &mut q_all[t * q_dim..(t + 1) * q_dim];
+                quant::matvec_with_emu(layer.attn_q.ty, layer.attn_q.bytes, d, q_dim, &x_norm, qt, emu);
+                quant::matvec_with_emu(layer.attn_k.ty, layer.attn_k.bytes, d, kv_dim, &x_norm, &mut k, emu);
+                quant::matvec_with_emu(layer.attn_v.ty, layer.attn_v.bytes, d, kv_dim, &x_norm, &mut v, emu);
+
+                if let Some(b) = &layer.attn_q_bias {
+                    for (o, &bv) in qt.iter_mut().zip(b.iter()) {
+                        *o += bv;
+                    }
+                }
+                if let Some(b) = &layer.attn_k_bias {
+                    for (o, &bv) in k.iter_mut().zip(b.iter()) {
+                        *o += bv;
+                    }
+                }
+                if let Some(b) = &layer.attn_v_bias {
+                    for (o, &bv) in v.iter_mut().zip(b.iter()) {
+                        *o += bv;
+                    }
+                }
+                if let Some(qn) = &layer.attn_q_norm {
+                    apply_head_rmsnorm(qt, n_heads, hd, qn, cfg.rms_norm_eps);
+                }
+                if let Some(kn) = &layer.attn_k_norm {
+                    apply_head_rmsnorm(&mut k, n_kv_heads, hd, kn, cfg.rms_norm_eps);
+                }
+
+                apply_rope(qt, n_heads, hd, cfg, t, self.rope_freqs.as_deref());
+                apply_attn_temp(qt, cfg.attn_temp_at(t));
+                apply_rope(&mut k, n_kv_heads, hd, cfg, t, self.rope_freqs.as_deref());
+
+                kv_k[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&k);
+                kv_v[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&v);
+            }
+
+            // Pass B: bidirectional GQA + residual FFN for every token.
+            for t in 0..t_len {
+                let q = &q_all[t * q_dim..(t + 1) * q_dim];
+                for h in 0..n_heads {
+                    let kvh = (h * n_kv_heads) / n_heads;
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    let oh = &mut attn_heads[h * hd..(h + 1) * hd];
+                    oh.fill(0.0);
+
+                    let mut m = f32::NEG_INFINITY;
+                    let mut denom = 0.0f32;
+                    for p in 0..t_len {
+                        let kh = &kv_k[p * kv_dim + kvh * hd..p * kv_dim + (kvh + 1) * hd];
+                        let vh = &kv_v[p * kv_dim + kvh * hd..p * kv_dim + (kvh + 1) * hd];
+                        let mut dot = 0.0f32;
+                        for j in 0..hd {
+                            dot += qh[j] * kh[j];
+                        }
+                        let score = dot * scale;
+                        let new_m = m.max(score);
+                        let exp_old = if denom > 0.0 { (m - new_m).exp() } else { 0.0 };
+                        let exp_new = (score - new_m).exp();
+                        denom = denom * exp_old + exp_new;
+                        m = new_m;
+                        for j in 0..hd {
+                            oh[j] = oh[j] * exp_old + exp_new * vh[j];
+                        }
+                    }
+                    let inv = 1.0 / denom;
+                    for j in 0..hd {
+                        oh[j] *= inv;
+                    }
+                }
+
+                quant::matvec_with_emu(
+                    layer.attn_output.ty,
+                    layer.attn_output.bytes,
+                    q_dim,
+                    d,
+                    &attn_heads,
+                    &mut attn_out,
+                    emu,
+                );
+                if t == last {
+                    if let Some(cb) = trace.as_mut() {
+                        cb("attn_out", l, &attn_out);
+                    }
+                }
+                let xt = &mut x[t * d..(t + 1) * d];
+                for i in 0..d {
+                    xt[i] += attn_out[i];
+                }
+
+                rmsnorm(&mut x_norm, xt, &layer.ffn_norm, cfg.rms_norm_eps);
+                quant::matvec_with_emu(
+                    layer.ffn_gate.ty,
+                    layer.ffn_gate.bytes,
+                    d,
+                    ffn_dim,
+                    &x_norm,
+                    &mut gate,
+                    emu,
+                );
+                quant::matvec_with_emu(
+                    layer.ffn_up.ty,
+                    layer.ffn_up.bytes,
+                    d,
+                    ffn_dim,
+                    &x_norm,
+                    &mut up,
+                    emu,
+                );
+                for i in 0..ffn_dim {
+                    let g = gate[i];
+                    let silu = g / (1.0 + (-g).exp());
+                    gate[i] = silu * up[i];
+                }
+                quant::matvec_with_emu(
+                    layer.ffn_down.ty,
+                    layer.ffn_down.bytes,
+                    ffn_dim,
+                    d,
+                    &gate,
+                    &mut ffn_out,
+                    emu,
+                );
+                if t == last {
+                    if let Some(cb) = trace.as_mut() {
+                        cb("ffn_out", l, &ffn_out);
+                    }
+                }
+                let xt = &mut x[t * d..(t + 1) * d];
+                for i in 0..d {
+                    xt[i] += ffn_out[i];
+                }
+                if t == last {
+                    if let Some(cb) = trace.as_mut() {
+                        cb("l_out", l, xt);
+                    }
+                }
+            }
+        }
+
+        let x_last = &x[last * d..(last + 1) * d];
+        rmsnorm(&mut x_norm, x_last, &self.output_norm, cfg.rms_norm_eps);
+        let mut logits = vec![0.0f32; cfg.vocab_size];
+        quant::matvec_with_emu(
+            self.output_weight.ty,
+            self.output_weight.bytes,
+            d,
+            cfg.vocab_size,
+            &x_norm,
+            &mut logits,
+            emu,
+        );
+        logits
+    }
 }
 
 fn apply_head_rmsnorm(x: &mut [f32], n_heads: usize, head_dim: usize, weight: &[f32], eps: f32) {
@@ -563,30 +1026,55 @@ fn apply_head_rmsnorm(x: &mut [f32], n_heads: usize, head_dim: usize, weight: &[
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn apply_attn_temp(q: &mut [f32], scale: f32) {
+    if scale != 1.0 {
+        for v in q.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
+
+fn yarn_ramp(low: f32, high: f32, pair_idx: usize) -> f32 {
+    let y = (pair_idx as f32 - low) / (high - low).max(0.001);
+    1.0 - y.clamp(0.0, 1.0)
+}
+
 fn apply_rope(
     x: &mut [f32],
     n_heads: usize,
     head_dim: usize,
-    rope_dim: usize,
+    cfg: &LlamaConfig,
     pos: usize,
-    freq_base: f32,
-    is_neox: bool,
     freq_factors: Option<&[f32]>,
 ) {
+    let rope_dim = cfg.rope_dim;
     let half = rope_dim / 2;
     let pos_f = pos as f32;
     let rope_dim_f = rope_dim as f32;
+    let yarn = cfg.yarn();
     for h in 0..n_heads {
         let xh = &mut x[h * head_dim..(h + 1) * head_dim];
         for i in 0..half {
-            let mut inv_freq = freq_base.powf(-2.0 * (i as f32) / rope_dim_f);
+            let mut inv_freq = cfg.rope_freq_base.powf(-2.0 * (i as f32) / rope_dim_f);
             if let Some(ff) = freq_factors {
                 inv_freq /= ff[i];
             }
-            let theta = pos_f * inv_freq;
-            let (s, c) = theta.sin_cos();
-            let (idx0, idx1) = if is_neox {
+            let theta_extrap = pos_f * inv_freq;
+            let (s, c) = if let Some(y) = yarn {
+                let theta_interp = y.freq_scale * theta_extrap;
+                let mut theta = theta_interp;
+                let mut mscale = y.attn_factor;
+                if y.ext_factor != 0.0 {
+                    let ramp_mix = yarn_ramp(y.corr_dim0, y.corr_dim1, i) * y.ext_factor;
+                    theta = theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+                    mscale *= 1.0 + 0.1 * (1.0 / y.freq_scale).ln();
+                }
+                let (s, c) = theta.sin_cos();
+                (s * mscale, c * mscale)
+            } else {
+                theta_extrap.sin_cos()
+            };
+            let (idx0, idx1) = if cfg.rope_neox {
                 (i, i + half)
             } else {
                 (2 * i, 2 * i + 1)

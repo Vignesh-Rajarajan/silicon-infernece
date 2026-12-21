@@ -79,7 +79,24 @@ struct RopeParams {
     uint  is_neox;          // 0 = Llama/Mistral interleaved (2i, 2i+1), 1 = Qwen/NeoX half-split (i, i+rope_dim/2)
     uint  has_freq_factors; // 1 = divide freq by rope_freqs[i]
     float freq_base;
+    uint  yarn_enabled;
+    uint  n_ctx_orig;
+    float freq_scale;
+    float ext_factor;
+    float attn_factor;
+    float beta_fast;
+    float beta_slow;
+    float corr_dim0;
+    float corr_dim1;
+    float attn_temp_scale;  // 0 = disabled
+    uint  attn_temp_floor;
+    uint  apply_attn_temp;  // 1 = scale this tensor after RoPE (Q only)
 };
+
+static float yarn_ramp(float low, float high, uint pair_idx) {
+    float y = (float(pair_idx) - low) / max(0.001f, high - low);
+    return 1.0f - clamp(y, 0.0f, 1.0f);
+}
 
 // Grid: (n_heads, t_len, 1), TG: (128, 1, 1)
 kernel void rope_f32(
@@ -102,9 +119,21 @@ kernel void rope_f32(
         if (p.has_freq_factors != 0u) {
             inv_freq /= freq_factors[i];
         }
-        float theta = float(pos) * inv_freq;
-        float c = cos(theta);
-        float s = sin(theta);
+        float theta_extrap = float(pos) * inv_freq;
+        float theta = theta_extrap;
+        float mscale = 1.0f;
+        if (p.yarn_enabled != 0u) {
+            float theta_interp = p.freq_scale * theta_extrap;
+            theta = theta_interp;
+            mscale = p.attn_factor;
+            if (p.ext_factor != 0.0f) {
+                float ramp_mix = yarn_ramp(p.corr_dim0, p.corr_dim1, i) * p.ext_factor;
+                theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+                mscale *= 1.0f + 0.1f * log(1.0f / p.freq_scale);
+            }
+        }
+        float c = cos(theta) * mscale;
+        float s = sin(theta) * mscale;
 
         uint idx0 = (p.is_neox != 0u) ? i : (2u * i);
         uint idx1 = (p.is_neox != 0u) ? (i + half_rope) : (2u * i + 1u);
@@ -112,6 +141,14 @@ kernel void rope_f32(
         float x1 = xh[idx1];
         xh[idx0] = x0 * c - x1 * s;
         xh[idx1] = x0 * s + x1 * c;
+    }
+
+    if (p.apply_attn_temp != 0u && p.attn_temp_scale != 0.0f && p.attn_temp_floor > 0u) {
+        float temp = log(floor(float(pos) / float(p.attn_temp_floor)) + 1.0f) * p.attn_temp_scale + 1.0f;
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint i = tid; i < p.head_dim; i += 128u) {
+            xh[i] *= temp;
+        }
     }
 }
 
@@ -148,10 +185,10 @@ struct LlamaAttnParams {
     uint  t_len;          // 1 for decode, T for prefill
     uint  sliding_window; // 0 = full causal attention
     float scale;          // 1 / sqrt(head_dim)
-    uint  _pad;
+    uint  total_seq_len;  // 0 = causal (cur_pos+1); >0 = bidirectional attend to 0..total_seq_len
 };
 
-// Unified GQA causal online-softmax attention (handles both decode t_len=1 and prefill t_len=T).
+// Unified GQA online-softmax attention (decode t_len=1, causal prefill, or bidirectional).
 // Grid: (n_heads, t_len, 1), TG: (128, 1, 1) = 4 SIMD groups splitting KV positions.
 // Supports any head_dim <= 256.
 kernel void llama_gqa_attention_f32(
@@ -173,7 +210,7 @@ kernel void llama_gqa_attention_f32(
     uint kv_dim = p.n_kv_heads * hd;
     uint kvh = (h * p.n_kv_heads) / p.n_heads;
     uint cur_pos = p.start_pos + t;
-    uint seq_len = cur_pos + 1u;
+    uint seq_len = (p.total_seq_len > 0u) ? p.total_seq_len : (cur_pos + 1u);
     uint win_start = (p.sliding_window > 0u && seq_len > p.sliding_window)
         ? (seq_len - p.sliding_window)
         : 0u;

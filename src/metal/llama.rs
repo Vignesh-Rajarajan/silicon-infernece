@@ -1,4 +1,4 @@
-//! Metal GPU backend for Standard Decoder-Only Transformers (`llama`, `qwen2`, `qwen3`, `mistral`, `smollm`, `phi3`).
+//! Metal GPU backend for Standard Decoder-Only Transformers (`llama`, `qwen2`, `qwen3`, `mistral`, `mistral3`, `smollm`, `phi3`).
 //!
 //! - Zero-copy `mmap` quantized weights via `ZeroCopyWeights` (`newBufferWithBytesNoCopy`)
 //! - Supports all 22 GGML dense formats (including `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ2_*`, `F16`, `BF16`)
@@ -89,6 +89,18 @@ struct RopeParams {
     is_neox: u32,
     has_freq_factors: u32,
     freq_base: f32,
+    yarn_enabled: u32,
+    n_ctx_orig: u32,
+    freq_scale: f32,
+    ext_factor: f32,
+    attn_factor: f32,
+    beta_fast: f32,
+    beta_slow: f32,
+    corr_dim0: f32,
+    corr_dim1: f32,
+    attn_temp_scale: f32,
+    attn_temp_floor: u32,
+    apply_attn_temp: u32,
 }
 
 #[repr(C)]
@@ -108,7 +120,7 @@ struct LlamaAttnParams {
     t_len: u32,
     sliding_window: u32,
     scale: f32,
-    _pad: u32,
+    total_seq_len: u32,
 }
 
 #[repr(C)]
@@ -148,6 +160,8 @@ pub struct MetalLlamaState {
     pub pos: usize,
     pub max_ctx: usize,
     pub kv_dim: usize,
+    /// Full-sequence residual stream for non-causal / bidirectional models (`[max_ctx, d_model]`).
+    pub seq_x: Option<MtlBuf>,
 }
 
 impl MetalLlamaState {
@@ -165,12 +179,18 @@ impl MetalLlamaState {
             kv_k.push(alloc_shared(device, bytes)?);
             kv_v.push(alloc_shared(device, bytes)?);
         }
+        let seq_x = if !cfg.is_causal {
+            Some(alloc_shared(device, clamped * cfg.embedding_length * 4)?)
+        } else {
+            None
+        };
         Ok(Self {
             kv_k,
             kv_v,
             pos: 0,
             max_ctx: clamped,
             kv_dim,
+            seq_x,
         })
     }
 
@@ -552,6 +572,9 @@ impl<'a> MetalLlamaModel<'a> {
         state: &mut MetalLlamaState,
     ) -> (Vec<f32>, MetalTokenStats) {
         assert!(!tokens.is_empty(), "prefill requires at least 1 token");
+        if !self.cfg.is_causal {
+            return self.forward_bidirectional(tokens, state);
+        }
         if tokens.len() == 1 {
             return self.forward_token(tokens[0], state, true);
         }
@@ -698,8 +721,8 @@ impl<'a> MetalLlamaModel<'a> {
             );
         }
 
-        // 3. RoPE on Q and K
-        self.encode_rope(enc, &self.scratch.q, cfg.head_count, start_pos, t_len);
+        // 3. RoPE on Q and K (+ optional Mistral3 Q temperature scale)
+        self.encode_rope_ex(enc, &self.scratch.q, cfg.head_count, start_pos, t_len, true);
         self.encode_rope(enc, &self.scratch.k, cfg.head_count_kv, start_pos, t_len);
 
         // 4. Append K, V to F16 KV cache
@@ -955,10 +978,23 @@ impl<'a> MetalLlamaModel<'a> {
         start_pos: usize,
         t_len: usize,
     ) {
+        self.encode_rope_ex(enc, x, n_heads, start_pos, t_len, false);
+    }
+
+    fn encode_rope_ex(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x: &MtlBuf,
+        n_heads: usize,
+        start_pos: usize,
+        t_len: usize,
+        apply_attn_temp: bool,
+    ) {
         let (has_ff, ff_off) = match self.rope_freqs {
             Some(s) => (1u32, s.offset),
             None => (0u32, 0usize),
         };
+        let yarn = self.cfg.yarn();
         let p = RopeParams {
             n_heads: n_heads as u32,
             head_dim: self.cfg.head_dim as u32,
@@ -968,6 +1004,18 @@ impl<'a> MetalLlamaModel<'a> {
             is_neox: u32::from(self.cfg.rope_neox),
             has_freq_factors: has_ff,
             freq_base: self.cfg.rope_freq_base,
+            yarn_enabled: u32::from(yarn.is_some()),
+            n_ctx_orig: yarn.map(|y| y.orig_ctx as u32).unwrap_or(0),
+            freq_scale: yarn.map(|y| y.freq_scale).unwrap_or(1.0),
+            ext_factor: yarn.map(|y| y.ext_factor).unwrap_or(0.0),
+            attn_factor: yarn.map(|y| y.attn_factor).unwrap_or(1.0),
+            beta_fast: yarn.map(|y| y.beta_fast).unwrap_or(32.0),
+            beta_slow: yarn.map(|y| y.beta_slow).unwrap_or(1.0),
+            corr_dim0: yarn.map(|y| y.corr_dim0).unwrap_or(0.0),
+            corr_dim1: yarn.map(|y| y.corr_dim1).unwrap_or(0.0),
+            attn_temp_scale: self.cfg.attn_temp_scale,
+            attn_temp_floor: self.cfg.attn_temp_floor as u32,
+            apply_attn_temp: u32::from(apply_attn_temp && self.cfg.attn_temp_scale != 0.0),
         };
         enc.setComputePipelineState(self.dev.pipeline("rope_f32"));
         unsafe {
@@ -1026,6 +1074,18 @@ impl<'a> MetalLlamaModel<'a> {
         t_len: usize,
         state: &MetalLlamaState,
     ) {
+        self.encode_attention_ex(enc, l, start_pos, t_len, state, 0);
+    }
+
+    fn encode_attention_ex(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        l: usize,
+        start_pos: usize,
+        t_len: usize,
+        state: &MetalLlamaState,
+        total_seq_len: u32,
+    ) {
         let p = LlamaAttnParams {
             n_heads: self.cfg.head_count as u32,
             n_kv_heads: self.cfg.head_count_kv as u32,
@@ -1034,7 +1094,7 @@ impl<'a> MetalLlamaModel<'a> {
             t_len: t_len as u32,
             sliding_window: self.cfg.sliding_window as u32,
             scale: 1.0f32 / (self.cfg.head_dim as f32).sqrt(),
-            _pad: 0,
+            total_seq_len,
         };
         enc.setComputePipelineState(self.dev.pipeline("llama_gqa_attention_f32"));
         unsafe {
@@ -1087,5 +1147,272 @@ impl<'a> MetalLlamaModel<'a> {
             set_bytes(enc, &p, 2);
         }
         enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(n.div_ceil(256)), size1d(256));
+    }
+
+    fn encode_copy(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        src: &MtlBuf,
+        src_byte_off: usize,
+        dst: &MtlBuf,
+        dst_byte_off: usize,
+        n: usize,
+    ) {
+        let p = VecParams {
+            n: n as u32,
+            scalar: 0.0,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("copy_vec_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&**src), src_byte_off, 0);
+            enc.setBuffer_offset_atIndex(Some(&**dst), dst_byte_off, 1);
+            set_bytes(enc, &p, 2);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(n.div_ceil(256)), size1d(256));
+    }
+
+    fn write_embeddings_into(&self, buf: &MtlBuf, tokens: &[u32]) {
+        let d = self.cfg.embedding_length;
+        let emb_bytes = &self.mmap.as_bytes()
+            [self.token_embd.offset..self.token_embd.offset + self.token_embd.byte_len];
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                buf.contents().as_ptr() as *mut f32,
+                tokens.len() * d,
+            )
+        };
+        for (t, &tid) in tokens.iter().enumerate() {
+            quant::read_row_f32(
+                self.token_embd.ty,
+                emb_bytes,
+                d,
+                tid as usize,
+                &mut dst[t * d..(t + 1) * d],
+            );
+        }
+    }
+
+    /// Layer-first bidirectional forward for non-causal Mistral3 / decision models.
+    pub fn forward_bidirectional(
+        &self,
+        tokens: &[u32],
+        state: &mut MetalLlamaState,
+    ) -> (Vec<f32>, MetalTokenStats) {
+        self.forward_bidirectional_inner(tokens, state, None::<fn(&str, usize, &[f32])>)
+    }
+
+    /// Traced bidirectional forward: commits after each layer so `--check` can compare `l_out`.
+    pub fn forward_bidirectional_traced<F>(
+        &self,
+        tokens: &[u32],
+        state: &mut MetalLlamaState,
+        on_node: F,
+    ) -> Vec<f32>
+    where
+        F: FnMut(&str, usize, &[f32]),
+    {
+        self.forward_bidirectional_inner(tokens, state, Some(on_node)).0
+    }
+
+    fn forward_bidirectional_inner<F>(
+        &self,
+        tokens: &[u32],
+        state: &mut MetalLlamaState,
+        mut trace: Option<F>,
+    ) -> (Vec<f32>, MetalTokenStats)
+    where
+        F: FnMut(&str, usize, &[f32]),
+    {
+        assert!(!tokens.is_empty(), "forward_bidirectional requires at least 1 token");
+        let t_len = tokens.len();
+        assert!(
+            t_len <= state.max_ctx,
+            "Context limit exceeded: seq={t_len} > max_ctx={}",
+            state.max_ctx
+        );
+        let seq_x = state
+            .seq_x
+            .as_ref()
+            .expect("bidirectional Metal state requires seq_x");
+        let d = self.cfg.embedding_length;
+        let last = t_len - 1;
+        let t0 = Instant::now();
+        let mut total_gpu_ms = 0.0f64;
+        let mut bytes_read: u64 = 0;
+
+        self.write_embeddings_into(seq_x, tokens);
+        if let Some(cb) = trace.as_mut() {
+            let x = read_buf_f32(seq_x, t_len * d);
+            cb("embd", 0, &x[last * d..(last + 1) * d]);
+        }
+
+        let tracing = trace.is_some();
+        if tracing {
+            for l in 0..self.cfg.block_count {
+                let cmd = self.dev.queue.commandBuffer().unwrap();
+                let enc = cmd.computeCommandEncoder().unwrap();
+                self.encode_bidirectional_layer(&enc, l, t_len, state, seq_x);
+                enc.endEncoding();
+                cmd.commit();
+                cmd.waitUntilCompleted();
+
+                let gs = cmd.GPUStartTime();
+                let ge = cmd.GPUEndTime();
+                if ge > gs {
+                    total_gpu_ms += (ge - gs) * 1000.0;
+                }
+                bytes_read += self.layers[l].layer_weight_bytes;
+
+                if let Some(cb) = trace.as_mut() {
+                    let last_chunk = ((t_len - 1) % MAX_PREFILL_CHUNK) + 1;
+                    let last_in_chunk = last_chunk - 1;
+                    let attn = read_buf_f32(&self.scratch.attn_out, last_chunk * d);
+                    let ffn = read_buf_f32(&self.scratch.ffn_out, last_chunk * d);
+                    cb("attn_out", l, &attn[last_in_chunk * d..(last_in_chunk + 1) * d]);
+                    cb("ffn_out", l, &ffn[last_in_chunk * d..(last_in_chunk + 1) * d]);
+                    let x = read_buf_f32(seq_x, t_len * d);
+                    cb("l_out", l, &x[last * d..(last + 1) * d]);
+                }
+            }
+        } else {
+            let cmd = self.dev.queue.commandBuffer().unwrap();
+            let enc = cmd.computeCommandEncoder().unwrap();
+            for l in 0..self.cfg.block_count {
+                self.encode_bidirectional_layer(&enc, l, t_len, state, seq_x);
+                bytes_read += self.layers[l].layer_weight_bytes;
+            }
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            let gs = cmd.GPUStartTime();
+            let ge = cmd.GPUEndTime();
+            if ge > gs {
+                total_gpu_ms += (ge - gs) * 1000.0;
+            }
+        }
+
+        let cmd = self.dev.queue.commandBuffer().unwrap();
+        let enc = cmd.computeCommandEncoder().unwrap();
+        self.encode_copy(
+            &enc,
+            seq_x,
+            last * d * 4,
+            &self.scratch.x,
+            0,
+            d,
+        );
+        self.encode_rmsnorm(
+            &enc,
+            &self.scratch.x,
+            self.output_norm,
+            &self.scratch.x_norm,
+            d,
+            1,
+        );
+        self.encode_matvec(
+            &enc,
+            self.output_weight,
+            &self.scratch.x_norm,
+            &self.scratch.logits,
+            d,
+            self.cfg.vocab_size,
+        );
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        bytes_read += self.output_weight.byte_len as u64;
+        let gs = cmd.GPUStartTime();
+        let ge = cmd.GPUEndTime();
+        if ge > gs {
+            total_gpu_ms += (ge - gs) * 1000.0;
+        }
+
+        state.pos = t_len;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        (
+            read_buf_f32(&self.scratch.logits, self.cfg.vocab_size),
+            MetalTokenStats {
+                wall_ms,
+                gpu_ms: if total_gpu_ms > 0.0 {
+                    total_gpu_ms
+                } else {
+                    wall_ms
+                },
+                bytes_read,
+            },
+        )
+    }
+
+    fn encode_bidirectional_layer(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        l: usize,
+        t_len: usize,
+        state: &MetalLlamaState,
+        seq_x: &MtlBuf,
+    ) {
+        let cfg = &self.cfg;
+        let layer = &self.layers[l];
+        let d = cfg.embedding_length;
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let ffn_dim = cfg.feed_forward_length;
+
+        // Pass A: fill K/V for every token.
+        let mut offset = 0usize;
+        while offset < t_len {
+            let chunk = (t_len - offset).min(MAX_PREFILL_CHUNK);
+            self.encode_copy(enc, seq_x, offset * d * 4, &self.scratch.x, 0, chunk * d);
+            self.encode_rmsnorm(enc, &self.scratch.x, layer.attn_norm, &self.scratch.x_norm, d, chunk);
+            self.encode_linear(enc, layer.attn_k, &self.scratch.x_norm, &self.scratch.k, d, kv_dim, chunk);
+            self.encode_linear(enc, layer.attn_v, &self.scratch.x_norm, &self.scratch.v, d, kv_dim, chunk);
+            if let Some(b) = layer.attn_k_bias {
+                self.encode_bias(enc, &self.scratch.k, b, kv_dim, chunk);
+            }
+            if let Some(b) = layer.attn_v_bias {
+                self.encode_bias(enc, &self.scratch.v, b, kv_dim, chunk);
+            }
+            if let Some(kn) = layer.attn_k_norm {
+                self.encode_head_rmsnorm(enc, &self.scratch.k, kn, cfg.head_count_kv, cfg.head_dim, chunk);
+            }
+            self.encode_rope(enc, &self.scratch.k, cfg.head_count_kv, offset, chunk);
+            self.encode_kv_append(enc, l, offset, chunk, state);
+            offset += chunk;
+        }
+
+        // Pass B: Q, bidirectional attention, residual FFN.
+        offset = 0;
+        while offset < t_len {
+            let chunk = (t_len - offset).min(MAX_PREFILL_CHUNK);
+            self.encode_copy(enc, seq_x, offset * d * 4, &self.scratch.x, 0, chunk * d);
+            self.encode_rmsnorm(enc, &self.scratch.x, layer.attn_norm, &self.scratch.x_norm, d, chunk);
+            self.encode_linear(enc, layer.attn_q, &self.scratch.x_norm, &self.scratch.q, d, q_dim, chunk);
+            if let Some(b) = layer.attn_q_bias {
+                self.encode_bias(enc, &self.scratch.q, b, q_dim, chunk);
+            }
+            if let Some(qn) = layer.attn_q_norm {
+                self.encode_head_rmsnorm(enc, &self.scratch.q, qn, cfg.head_count, cfg.head_dim, chunk);
+            }
+            self.encode_rope_ex(enc, &self.scratch.q, cfg.head_count, offset, chunk, true);
+            self.encode_attention_ex(enc, l, offset, chunk, state, t_len as u32);
+            self.encode_linear(
+                enc,
+                layer.attn_output,
+                &self.scratch.attn_heads,
+                &self.scratch.attn_out,
+                q_dim,
+                d,
+                chunk,
+            );
+            self.encode_add_inplace(enc, &self.scratch.x, &self.scratch.attn_out, chunk * d);
+            self.encode_rmsnorm(enc, &self.scratch.x, layer.ffn_norm, &self.scratch.x_norm, d, chunk);
+            self.encode_linear(enc, layer.ffn_gate, &self.scratch.x_norm, &self.scratch.gate, d, ffn_dim, chunk);
+            self.encode_linear(enc, layer.ffn_up, &self.scratch.x_norm, &self.scratch.up, d, ffn_dim, chunk);
+            self.encode_swiglu(enc, chunk * ffn_dim);
+            self.encode_linear(enc, layer.ffn_down, &self.scratch.gate, &self.scratch.ffn_out, ffn_dim, d, chunk);
+            self.encode_add_inplace(enc, &self.scratch.x, &self.scratch.ffn_out, chunk * d);
+            self.encode_copy(enc, &self.scratch.x, 0, seq_x, offset * d * 4, chunk * d);
+            offset += chunk;
+        }
     }
 }

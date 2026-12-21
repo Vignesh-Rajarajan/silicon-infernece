@@ -209,6 +209,16 @@ impl MetadataValue {
             _ => None,
         }
     }
+
+    pub fn as_str_vec(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Array(items) => items
+                .iter()
+                .map(|v| v.as_str().map(|s| s.to_string()))
+                .collect(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -7,6 +7,9 @@ use std::time::Instant;
 
 use silicon_infer::chat::{ChatMessage, ChatStreamFormatter, ChatTemplate, StopCriteria};
 use silicon_infer::config::{env_bool, env_var, RuntimeConfig};
+use silicon_infer::decision::{
+    default_temperature, encode_decision_prompt, score_labels, DecisionResult,
+};
 use silicon_infer::engine::AnyCpuEngine;
 use silicon_infer::gguf::GgufFile;
 use silicon_infer::mmap::MmapFile;
@@ -67,6 +70,13 @@ struct Cli {
     rep_penalty: f32,
     seed: u64,
     stop_strings: Vec<String>,
+    decide: bool,
+    raw: bool,
+    json: bool,
+    state: Option<String>,
+    question: Option<String>,
+    options: Vec<String>,
+    prompt_explicit: bool,
 }
 
 fn print_usage() {
@@ -105,6 +115,12 @@ fn print_usage() {
          \x20     --rep-penalty <f>     Repetition penalty ($SILICON_INFER_REP_PENALTY; default: 1.0)\n\
          \x20     --seed <u64>          PRNG seed ($SILICON_INFER_SEED; default: 42)\n\
          \x20     --stop <str>          Extra stop string (repeatable)\n\
+         \x20     --decide              Single-pass decision scoring (auto for decision models)\n\
+         \x20     --raw                 Disable auto --decide and run causal/raw generation\n\
+         \x20     --state <text>        Decision state / evidence text or JSON\n\
+         \x20     --question <text>     Decision question text\n\
+         \x20     --options <A,B,C>     Option labels or codes to score (comma-separated)\n\
+         \x20     --json                Emit decision result as JSON\n\
          \x20 -h, --help                Show this help"
     );
 }
@@ -188,6 +204,13 @@ fn parse_cli() -> Cli {
         .unwrap_or(1.0);
     let mut seed: u64 = env_parsed("SEED").or(file_cfg.seed).unwrap_or(42);
     let mut stop_strings: Vec<String> = Vec::new();
+    let mut decide = false;
+    let mut raw = false;
+    let mut json = false;
+    let mut state: Option<String> = None;
+    let mut question: Option<String> = None;
+    let mut options: Vec<String> = Vec::new();
+    let mut prompt_explicit = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -205,6 +228,7 @@ fn parse_cli() -> Cli {
             }
             "-p" | "--prompt" if i + 1 < args.len() => {
                 prompt = Some(args[i + 1].clone());
+                prompt_explicit = true;
                 i += 2;
             }
             "--backend" if i + 1 < args.len() => {
@@ -346,8 +370,37 @@ fn parse_cli() -> Cli {
                 stop_strings.push(args[i + 1].clone());
                 i += 2;
             }
+            "--decide" => {
+                decide = true;
+                i += 1;
+            }
+            "--raw" => {
+                raw = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--state" if i + 1 < args.len() => {
+                state = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--question" if i + 1 < args.len() => {
+                question = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--options" if i + 1 < args.len() => {
+                options = args[i + 1]
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                i += 2;
+            }
             other if !other.starts_with('-') && prompt.is_none() => {
                 prompt = Some(other.to_string());
+                prompt_explicit = true;
                 i += 1;
             }
             other => {
@@ -431,6 +484,13 @@ fn parse_cli() -> Cli {
         rep_penalty,
         seed,
         stop_strings,
+        decide,
+        raw,
+        json,
+        state,
+        question,
+        options,
+        prompt_explicit,
     }
 }
 
@@ -468,6 +528,271 @@ fn argmax_id(logits: &[f32]) -> u32 {
         }
     }
     best_i as u32
+}
+
+fn option_codes_and_labels(
+    cfg: &silicon_infer::model::llama::DecisionConfig,
+    options: &[String],
+    structured_state_question: bool,
+) -> (Vec<String>, Vec<String>) {
+    if options.is_empty() {
+        if structured_state_question {
+            let labels = vec!["yes".to_string(), "no".to_string()];
+            let codes: Vec<String> = cfg.labels.iter().take(labels.len()).cloned().collect();
+            return (codes, labels);
+        }
+        return (cfg.labels.clone(), Vec::new());
+    }
+    if structured_state_question {
+        let codes: Vec<String> = cfg.labels.iter().take(options.len()).cloned().collect();
+        return (codes, options.to_vec());
+    }
+    let all_codes = options.iter().all(|o| cfg.labels.iter().any(|l| l == o));
+    if all_codes {
+        (options.to_vec(), options.to_vec())
+    } else {
+        let codes: Vec<String> = cfg.labels.iter().take(options.len()).cloned().collect();
+        (codes, options.to_vec())
+    }
+}
+
+fn print_decision(cli: &Cli, result: &DecisionResult, gpu_ms: Option<f64>, wall_ms: f64, n_tok: usize) {
+    if cli.json {
+        let mut probs = serde_json::Map::new();
+        for s in &result.scores {
+            probs.insert(s.code.clone(), serde_json::json!(s.prob));
+        }
+        let mut obj = serde_json::json!({
+            "choice": result.choice,
+            "probs": probs,
+            "wall_ms": wall_ms,
+            "prompt_tokens": n_tok,
+        });
+        if let Some(ms) = gpu_ms {
+            obj["gpu_ms"] = serde_json::json!(ms);
+        }
+        println!("{}", obj);
+        return;
+    }
+    println!("choice: {}", result.choice);
+    let mut ranked = result.scores.clone();
+    ranked.sort_by(|a, b| b.prob.total_cmp(&a.prob));
+    let show = ranked.len().min(8);
+    for s in ranked.iter().take(show) {
+        println!("  {:>4}  p={:.4}  logit={:.4}", s.code, s.prob, s.logit);
+    }
+    if ranked.len() > show {
+        eprintln!("  ... {} more labels", ranked.len() - show);
+    }
+    if let Some(ms) = gpu_ms {
+        eprintln!(
+            "[decide] {} tok in {:.1} ms wall, {:.1} ms gpu",
+            n_tok, wall_ms, ms
+        );
+    } else {
+        eprintln!("[decide] {} tok in {:.1} ms wall", n_tok, wall_ms);
+    }
+}
+
+fn require_decision_config(
+    cfg: &ModelConfig,
+) -> (
+    &silicon_infer::model::llama::LlamaConfig,
+    &silicon_infer::model::llama::DecisionConfig,
+) {
+    let Some(llama) = cfg.llama() else {
+        eprintln!("--decide is only supported for decision models (e.g. mistral3 with decision metadata)");
+        process::exit(1);
+    };
+    let Some(dcfg) = llama.decision.as_ref() else {
+        eprintln!("Model '{}' does not contain decision metadata", cfg.name());
+        process::exit(1);
+    };
+    (llama, dcfg)
+}
+
+fn run_cpu_decide(
+    cli: &Cli,
+    cfg: &ModelConfig,
+    gguf: &GgufFile,
+    mmap: &MmapFile,
+    tok: &Tokenizer,
+) {
+    let (llama, dcfg) = require_decision_config(cfg);
+    let structured = cli.state.is_some() && cli.question.is_some();
+    let (codes, labels) = option_codes_and_labels(dcfg, &cli.options, structured);
+    let prompt_ids = encode_decision_prompt(
+        tok,
+        dcfg,
+        &cli.prompt,
+        cli.state.as_deref(),
+        cli.question.as_deref(),
+        &labels,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Failed to build decision prompt: {e}");
+        process::exit(1);
+    });
+    let t0 = Instant::now();
+    let model = CpuModel::load(cfg.clone(), gguf, mmap).expect("CPU model load failed");
+    let opts = ForwardOpts {
+        emulate_ggml: cli.emu,
+    };
+    let logits = model.forward_sequence(&prompt_ids, opts, None);
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let result = score_labels(
+        &logits,
+        dcfg,
+        Some(&codes),
+        default_temperature(llama),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Decision scoring failed: {e}");
+        process::exit(1);
+    });
+    print_decision(cli, &result, None, wall_ms, prompt_ids.len());
+}
+
+#[cfg(target_os = "macos")]
+fn run_metal_decide(
+    cli: &Cli,
+    cfg: &ModelConfig,
+    gguf: &GgufFile,
+    mmap: &MmapFile,
+    tok: &Tokenizer,
+) {
+    let (llama, dcfg) = require_decision_config(cfg);
+    let structured = cli.state.is_some() && cli.question.is_some();
+    let (codes, labels) = option_codes_and_labels(dcfg, &cli.options, structured);
+    let prompt_ids = encode_decision_prompt(
+        tok,
+        dcfg,
+        &cli.prompt,
+        cli.state.as_deref(),
+        cli.question.as_deref(),
+        &labels,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Failed to build decision prompt: {e}");
+        process::exit(1);
+    });
+    let t0 = Instant::now();
+    let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
+    let mut state = model
+        .new_state_with_max_ctx(cli.ctx_size.min(cfg.context_length()).max(prompt_ids.len()))
+        .expect("MetalState alloc failed");
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "Loaded {} on Metal ({}) in {:.2} ms | decide tokens={}",
+        cfg.summary(),
+        model.dev().name(),
+        load_ms,
+        prompt_ids.len()
+    );
+    let tp0 = Instant::now();
+    let (logits, stats) = model.prefill(&prompt_ids, &mut state);
+    let wall_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+    let result = score_labels(
+        &logits,
+        dcfg,
+        Some(&codes),
+        default_temperature(llama),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Decision scoring failed: {e}");
+        process::exit(1);
+    });
+    print_decision(cli, &result, Some(stats.gpu_ms), wall_ms, prompt_ids.len());
+}
+
+#[cfg(target_os = "macos")]
+fn run_noncausal_check(
+    cli: &Cli,
+    cfg: &ModelConfig,
+    gguf: &GgufFile,
+    mmap: &MmapFile,
+    tok: &Tokenizer,
+    prompt_ids: &[u32],
+) {
+    let t0 = Instant::now();
+    let cpu_model = CpuModel::load(cfg.clone(), gguf, mmap).expect("CPU model load failed");
+    let gpu_model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "Loaded {} on CPU + Metal ({}) in {:.2} ms | bidirectional tokens={}",
+        cfg.summary(),
+        gpu_model.dev().name(),
+        load_ms,
+        prompt_ids.len()
+    );
+
+    let mut cpu_nodes: HashMap<(String, usize), Vec<f32>> = HashMap::new();
+    let cpu_opts = ForwardOpts {
+        emulate_ggml: false,
+    };
+    let cpu_logits = {
+        let mut cb = |name: &str, l: usize, data: &[f32]| {
+            cpu_nodes.insert((name.to_string(), l), data.to_vec());
+        };
+        cpu_model.forward_sequence(prompt_ids, cpu_opts, Some(&mut cb))
+    };
+
+    let mut gpu_state = gpu_model
+        .new_state_with_max_ctx(cli.ctx_size.min(cfg.context_length()).max(prompt_ids.len()))
+        .expect("MetalState alloc failed");
+    let mut min_node_cos = 1.0f64;
+    let mut worst_node = String::new();
+    let mut bad_nodes = 0usize;
+    let gpu_logits = gpu_model.forward_bidirectional_traced(prompt_ids, &mut gpu_state, |name, l, gpu_data| {
+        if let Some(cpu_data) = cpu_nodes.get(&(name.to_string(), l)) {
+            let c = cosine_sim(cpu_data, gpu_data);
+            if c < min_node_cos {
+                min_node_cos = c;
+                worst_node = format!("l={l} {name}");
+            }
+            if c < 0.999 {
+                bad_nodes += 1;
+                if bad_nodes <= 12 {
+                    eprintln!("  [WARN] l={l} {name}: cos={c:.6}");
+                }
+            }
+        }
+    });
+    let logits_cos = cosine_sim(&cpu_logits, &gpu_logits);
+    let cpu_top = argmax_id(&cpu_logits);
+    let gpu_top = argmax_id(&gpu_logits);
+    let mut decision_match = cpu_top == gpu_top;
+    if let Some(dcfg) = cfg.llama().and_then(|c| c.decision.as_ref()) {
+        let cpu_choice = score_labels(&cpu_logits, dcfg, None, 1.0).ok().map(|r| r.choice);
+        let gpu_choice = score_labels(&gpu_logits, dcfg, None, 1.0).ok().map(|r| r.choice);
+        decision_match = cpu_choice == gpu_choice;
+        eprintln!(
+            "  decision cpu={:?} metal={:?}",
+            cpu_choice, gpu_choice
+        );
+    }
+    let node_ok = min_node_cos > 0.999;
+    let logit_ok = logits_cos > 0.9999;
+    eprintln!(
+        "\n=== Bidirectional Check ===\n\
+         \x20 min_node_cos : {:.6} (worst: {})\n\
+         \x20 nodes < 0.999: {}\n\
+         \x20 logits cos   : {:.6}\n\
+         \x20 top-1 match  : {}\n\
+         \x20 node gate    : {}\n\
+         \x20 logit gate   : {}",
+        min_node_cos,
+        worst_node,
+        bad_nodes,
+        logits_cos,
+        if decision_match { "PASS" } else { "FAIL" },
+        if node_ok { "PASS" } else { "FAIL" },
+        if logit_ok { "PASS" } else { "FAIL" },
+    );
+    if !(node_ok && logit_ok && decision_match) {
+        process::exit(1);
+    }
+    let _ = tok;
 }
 
 fn render_prompt(cli: &Cli, gguf: &GgufFile) -> String {
@@ -1194,6 +1519,11 @@ fn main() {
     let tok = Tokenizer::from_gguf(&gguf).expect("Tokenizer load failed");
     let mmap = MmapFile::open(&cli.model_path).expect("mmap failed");
 
+    let mut cli = cli;
+    if !cli.raw && (cli.decide || cfg.is_decision()) {
+        cli.decide = true;
+    }
+
     match cli.backend {
         Backend::Metal => {
             #[cfg(target_os = "macos")]
@@ -1216,11 +1546,44 @@ fn main() {
                 } else if cli.repl {
                     run_metal_repl(&cli, &cfg, &gguf, &mmap, &tok);
                 } else {
-                    let rendered_prompt = render_prompt(&cli, &gguf);
-                    if cli.check {
-                        run_metal_check(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+                    if cli.decide {
+                        if cli.check {
+                            let (_llama, dcfg) = require_decision_config(&cfg);
+                            let structured = cli.state.is_some() && cli.question.is_some();
+                            let (_codes, labels) =
+                                option_codes_and_labels(dcfg, &cli.options, structured);
+                            let prompt_ids = encode_decision_prompt(
+                                &tok,
+                                dcfg,
+                                if cli.prompt_explicit {
+                                    &cli.prompt
+                                } else {
+                                    "The capital of France is Paris."
+                                },
+                                cli.state.as_deref(),
+                                cli.question.as_deref(),
+                                &labels,
+                            )
+                            .unwrap_or_else(|e| {
+                                eprintln!("Failed to build decision prompt: {e}");
+                                process::exit(1);
+                            });
+                            run_noncausal_check(&cli, &cfg, &gguf, &mmap, &tok, &prompt_ids);
+                        } else {
+                            run_metal_decide(&cli, &cfg, &gguf, &mmap, &tok);
+                        }
                     } else {
-                        run_metal(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+                        let rendered_prompt = render_prompt(&cli, &gguf);
+                        if cli.check {
+                            if !cfg.is_causal() {
+                                let prompt_ids = tok.encode_prompt(&rendered_prompt, true);
+                                run_noncausal_check(&cli, &cfg, &gguf, &mmap, &tok, &prompt_ids);
+                            } else {
+                                run_metal_check(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+                            }
+                        } else {
+                            run_metal(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+                        }
                     }
                 }
                 return;
@@ -1237,6 +1600,15 @@ fn main() {
                 process::exit(1);
             }
         }
+    }
+
+    if cli.decide {
+        if cli.check {
+            eprintln!("--check requires --backend metal");
+            process::exit(1);
+        }
+        run_cpu_decide(&cli, &cfg, &gguf, &mmap, &tok);
+        return;
     }
 
     let rendered_prompt = render_prompt(&cli, &gguf);

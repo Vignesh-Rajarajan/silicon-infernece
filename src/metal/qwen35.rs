@@ -80,6 +80,18 @@ struct RopeParams {
     is_neox: u32,
     has_freq_factors: u32,
     freq_base: f32,
+    yarn_enabled: u32,
+    n_ctx_orig: u32,
+    freq_scale: f32,
+    ext_factor: f32,
+    attn_factor: f32,
+    beta_fast: f32,
+    beta_slow: f32,
+    corr_dim0: f32,
+    corr_dim1: f32,
+    attn_temp_scale: f32,
+    attn_temp_floor: u32,
+    apply_attn_temp: u32,
 }
 
 #[repr(C)]
@@ -1555,6 +1567,18 @@ impl<'a> MetalQwen35Model<'a> {
             is_neox: 1,
             has_freq_factors: 0,
             freq_base: self.cfg.rope_freq_base,
+            yarn_enabled: 0,
+            n_ctx_orig: 0,
+            freq_scale: 1.0,
+            ext_factor: 0.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            corr_dim0: 0.0,
+            corr_dim1: 0.0,
+            attn_temp_scale: 0.0,
+            attn_temp_floor: 0,
+            apply_attn_temp: 0,
         };
         enc.setComputePipelineState(self.dev.pipeline("rope_f32"));
         unsafe {
