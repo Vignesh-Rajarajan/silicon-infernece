@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
-use silicon_infer::chat::{ChatMessage, ChatStreamFormatter, ChatTemplate, StopCriteria};
+use silicon_infer::chat::{
+    ends_in_open_think, split_reasoning, ChatMessage, ChatStreamFormatter, ChatTemplate,
+    ReasoningEffort, StopCriteria,
+};
 use silicon_infer::config::{env_bool, env_var, RuntimeConfig};
 use silicon_infer::decision::{
     default_temperature, encode_decision_prompt, score_labels, DecisionResult,
@@ -58,11 +61,12 @@ struct Cli {
     host: String,
     port: u16,
     hide_thinking: bool,
+    no_think: bool,
     raw_tags: bool,
     greedy: bool,
     max_tokens: usize,
     emu: bool,
-    reasoning_effort: Option<f32>,
+    reasoning_effort: Option<ReasoningEffort>,
     temp: f32,
     top_k: usize,
     top_p: f32,
@@ -77,6 +81,9 @@ struct Cli {
     question: Option<String>,
     options: Vec<String>,
     prompt_explicit: bool,
+    image: Option<PathBuf>,
+    /// `--temp` was given on the command line.
+    temp_flag: bool,
 }
 
 fn print_usage() {
@@ -102,9 +109,10 @@ fn print_usage() {
          \x20     --host <addr>         HTTP bind address for --serve ($SILICON_INFER_HOST; default: 127.0.0.1)\n\
          \x20     --port <N>            HTTP bind port for --serve ($SILICON_INFER_PORT; default: 8080)\n\
          \x20     --hide-thinking       Suppress thinking tokens in --chat / --repl ($SILICON_INFER_HIDE_THINKING)\n\
+         \x20     --no-think            Disable thinking (enable_thinking=false) in --chat / --repl / --serve\n\
          \x20     --raw-tags            Print raw special tags in chat mode ($SILICON_INFER_RAW_TAGS)\n\
          \x20     --system <text>       Optional system message ($SILICON_INFER_SYSTEM; used with --chat / --repl)\n\
-         \x20     --effort <0.0..0.99>  Thinking effort level ($SILICON_INFER_EFFORT; used with --chat / --repl / --serve)\n\
+         \x20     --effort <f|level>    Thinking effort: 0.0..0.99 or low|medium|high|xhigh, per model ($SILICON_INFER_EFFORT; used with --chat / --repl / --serve)\n\
          \x20     --greedy              Greedy argmax decoding (lowest ID wins ties)\n\
          \x20 -n, --max-tokens <N>      Max new tokens ($SILICON_INFER_MAX_TOKENS; default: 64, 32 --check, 1024 --repl/--serve)\n\
          \x20     --emu                 Enable GGML Q8_K/Q8_0/f16 CPU emulation ($SILICON_INFER_Q8_EMU=1)\n\
@@ -121,6 +129,7 @@ fn print_usage() {
          \x20     --question <text>     Decision question text\n\
          \x20     --options <A,B,C>     Option labels or codes to score (comma-separated)\n\
          \x20     --json                Emit decision result as JSON\n\
+         \x20     --image <path>        Optional screenshot / image for Gemma 4 `.litertlm` vision\n\
          \x20 -h, --help                Show this help"
     );
 }
@@ -188,13 +197,14 @@ fn parse_cli() -> Cli {
     let mut hide_thinking = env_bool("HIDE_THINKING")
         .or(file_cfg.hide_thinking)
         .unwrap_or(false);
+    let mut no_think = false;
     let mut raw_tags = env_bool("RAW_TAGS").or(file_cfg.raw_tags).unwrap_or(false);
     let mut greedy = false;
     let mut max_tokens_opt: Option<usize> = env_parsed("MAX_TOKENS").or(file_cfg.max_tokens);
     let mut emu = env_bool("Q8_EMU")
         .or(file_cfg.emu)
         .unwrap_or_else(|| ForwardOpts::from_env().emulate_ggml);
-    let mut reasoning_effort: Option<f32> = env_parsed("EFFORT").or(file_cfg.reasoning_effort);
+    let mut reasoning_effort: Option<ReasoningEffort> = env_parsed("EFFORT").or_else(|| file_cfg.reasoning_effort.clone());
     let mut temp: f32 = env_parsed("TEMP").or(file_cfg.temp).unwrap_or(0.7);
     let mut top_k: usize = env_parsed("TOP_K").or(file_cfg.top_k).unwrap_or(40);
     let mut top_p: f32 = env_parsed("TOP_P").or(file_cfg.top_p).unwrap_or(0.95);
@@ -211,6 +221,8 @@ fn parse_cli() -> Cli {
     let mut question: Option<String> = None;
     let mut options: Vec<String> = Vec::new();
     let mut prompt_explicit = false;
+    let mut image: Option<PathBuf> = None;
+    let mut temp_flag = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -297,6 +309,10 @@ fn parse_cli() -> Cli {
                 hide_thinking = true;
                 i += 1;
             }
+            "--no-think" => {
+                no_think = true;
+                i += 1;
+            }
             "--raw-tags" => {
                 raw_tags = true;
                 i += 1;
@@ -318,13 +334,14 @@ fn parse_cli() -> Cli {
                 i += 1;
             }
             "--effort" if i + 1 < args.len() => {
-                reasoning_effort = Some(args[i + 1].parse().unwrap_or_else(|_| {
-                    eprintln!("Invalid float for --effort: {}", args[i + 1]);
+                reasoning_effort = Some(args[i + 1].parse().unwrap_or_else(|e| {
+                    eprintln!("Invalid value for --effort: {e}");
                     process::exit(1);
                 }));
                 i += 2;
             }
             "--temp" if i + 1 < args.len() => {
+                temp_flag = true;
                 temp = args[i + 1].parse().unwrap_or_else(|_| {
                     eprintln!("Invalid float for --temp: {}", args[i + 1]);
                     process::exit(1);
@@ -381,6 +398,10 @@ fn parse_cli() -> Cli {
             "--json" => {
                 json = true;
                 i += 1;
+            }
+            "--image" if i + 1 < args.len() => {
+                image = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
             }
             "--state" if i + 1 < args.len() => {
                 state = Some(args[i + 1].clone());
@@ -472,6 +493,7 @@ fn parse_cli() -> Cli {
         host,
         port,
         hide_thinking,
+        no_think,
         raw_tags,
         greedy,
         max_tokens,
@@ -491,6 +513,8 @@ fn parse_cli() -> Cli {
         question,
         options,
         prompt_explicit,
+        image,
+        temp_flag,
     }
 }
 
@@ -806,7 +830,8 @@ fn render_prompt(cli: &Cli, gguf: &GgufFile) -> String {
             msgs.push(ChatMessage::system(sys));
         }
         msgs.push(ChatMessage::user(&cli.prompt));
-        tmpl.render(&msgs, cli.reasoning_effort).unwrap_or_else(|e| {
+        let thinking = cli.no_think.then_some(false);
+        tmpl.render_with(&msgs, cli.reasoning_effort.as_ref(), thinking).unwrap_or_else(|e| {
             eprintln!("Failed to render chat template: {e}");
             process::exit(1);
         })
@@ -1059,6 +1084,10 @@ fn run_metal(
         );
     }
 
+    if !cli.bench && cli.chat && ends_in_open_think(rendered_prompt) {
+        let _ = formatter.start_in_thinking(&mut stdout);
+    }
+
     let td0 = Instant::now();
     for step in 0..cli.max_tokens {
         let next_id = sampler.sample(&last_logits, &history);
@@ -1262,12 +1291,15 @@ fn run_metal_repl(
         .expect("MetalState alloc failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let tmpl = ChatTemplate::from_gguf(gguf).ok();
+    let mut tmpl = ChatTemplate::from_gguf(gguf).ok();
+    if let Some(t) = tmpl.as_mut().filter(|_| cli.no_think) {
+        t.set_enable_thinking(false);
+    }
     let mut sampler = build_sampler(cli);
     let stop = StopCriteria::default_for_tokenizer(tok, cli.stop_strings.clone());
     let end_msg_id = tok.token_id("<|end_message|>");
 
-    let mut effort = cli.reasoning_effort;
+    let mut effort = cli.reasoning_effort.clone();
     let mut hide_thinking = cli.hide_thinking;
     let mut turn = 0usize;
     let mut history: Vec<u32> = Vec::new();
@@ -1286,9 +1318,9 @@ fn run_metal_repl(
         load_ms,
         cli.max_tokens,
         state.max_ctx(),
-        effort.map(|e| format!("{e:.2}")).unwrap_or_else(|| "default".to_string()),
+        effort.as_ref().map_or_else(|| "default".to_string(), ToString::to_string),
     );
-    eprintln!("Commands: /clear (reset KV), /thinking (toggle thinking), /effort <0.0..0.99>, /exit");
+    eprintln!("Commands: /clear (reset KV), /thinking (toggle thinking), /effort <f|level>, /exit");
 
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -1336,26 +1368,31 @@ fn run_metal_repl(
                     if arg.is_empty() {
                         eprintln!(
                             "[effort: {}]",
-                            effort.map(|e| format!("{e:.2}")).unwrap_or_else(|| "default".to_string())
+                            effort.as_ref().map_or_else(|| "default".to_string(), ToString::to_string)
                         );
-                    } else if let Ok(v) = arg.parse::<f32>() {
-                        effort = Some(v);
-                        if turn > 0 {
-                            eprintln!("[effort set to {v:.2} — run /clear to apply to a fresh session]");
-                        } else {
-                            eprintln!("[effort set to {v:.2}]");
-                        }
                     } else {
-                        eprintln!("[invalid effort '{arg}' — expected a float like 0.0 or 0.5]");
+                        match arg.parse::<ReasoningEffort>() {
+                            Ok(v) => {
+                                if turn > 0 && cfg.is_inkling() {
+                                    eprintln!("[effort set to {v} — run /clear to apply to a fresh session]");
+                                } else {
+                                    eprintln!("[effort set to {v}]");
+                                }
+                                effort = Some(v);
+                            }
+                            Err(e) => eprintln!("[{e}]"),
+                        }
                     }
                 }
                 _ => {
-                    eprintln!("[unknown command '{cmd}' — try /clear, /thinking, /effort <f>, /exit]");
+                    eprintln!("[unknown command '{cmd}' — try /clear, /thinking, /effort <f|level>, /exit]");
                 }
             }
             continue;
         }
 
+        // Set when the rendered prompt leaves `<think>` open for this turn.
+        let mut open_think = false;
         let turn_ids: Vec<u32> = if cfg.is_inkling() {
             if turn == 0 {
                 let mut msgs = Vec::new();
@@ -1366,12 +1403,14 @@ fn run_metal_repl(
                 let rendered = tmpl
                     .as_ref()
                     .expect("Inkling-2 GGUF missing tokenizer.chat_template")
-                    .render(&msgs, effort)
-                    .unwrap_or_else(|e| {
+                    .render(&msgs, effort.as_ref());
+                match rendered {
+                    Ok(rendered) => tok.encode(&rendered),
+                    Err(e) => {
                         eprintln!("Failed to render chat template: {e}");
-                        process::exit(1);
-                    });
-                tok.encode(&rendered)
+                        continue;
+                    }
+                }
             } else {
                 let mut ids = std::mem::take(&mut pending_tail);
                 let turn_str = format!("<|message_user|><|content_text|>{input}<|end_message|>");
@@ -1381,10 +1420,14 @@ fn run_metal_repl(
         } else {
             chat_history.push(ChatMessage::user(input));
             let rendered = match &tmpl {
-                Some(t) => t.render(&chat_history, effort).unwrap_or_else(|e| {
-                    eprintln!("Failed to render chat template: {e}");
-                    process::exit(1);
-                }),
+                Some(t) => match t.render(&chat_history, effort.as_ref()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Failed to render chat template: {e}");
+                        chat_history.pop();
+                        continue;
+                    }
+                },
                 None => {
                     let mut s = String::new();
                     for m in &chat_history {
@@ -1394,6 +1437,7 @@ fn run_metal_repl(
                     s
                 }
             };
+            open_think = ends_in_open_think(&rendered);
             let full_ids = tok.encode_prompt(&rendered, true);
             if !cached_tokens.is_empty()
                 && cached_tokens.len() < full_ids.len()
@@ -1415,6 +1459,9 @@ fn run_metal_repl(
                 state.pos(),
                 state.max_ctx()
             );
+            if !cfg.is_inkling() {
+                chat_history.pop();
+            }
             continue;
         }
 
@@ -1430,6 +1477,10 @@ fn run_metal_repl(
         let mut decode_fwds = 0usize;
         let mut last_gen_id: Option<u32> = None;
         let mut unforwarded_id: Option<u32> = None;
+
+        if open_think {
+            let _ = formatter.start_in_thinking(&mut stdout);
+        }
 
         let td0 = Instant::now();
         for step in 0..cli.max_tokens {
@@ -1475,7 +1526,12 @@ fn run_metal_repl(
                 }
             }
         } else {
-            chat_history.push(ChatMessage::assistant(generated_text.trim().to_string()));
+            let (reasoning, answer) = if tmpl.as_ref().is_some_and(ChatTemplate::uses_reasoning_content) {
+                split_reasoning(&generated_text, open_think)
+            } else {
+                (None, generated_text.trim().to_string())
+            };
+            chat_history.push(ChatMessage::assistant(answer).with_reasoning(reasoning));
         }
 
         turn += 1;
@@ -1507,6 +1563,57 @@ fn run_metal_repl(
 fn main() {
     let cli = parse_cli();
 
+    let litertlm_magic = std::fs::File::open(&cli.model_path)
+        .ok()
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut magic = [0u8; 8];
+            f.read_exact(&mut magic).ok()?;
+            Some(silicon_infer::litertlm::looks_like_litertlm(&magic))
+        })
+        .unwrap_or(false);
+    if silicon_infer::litertlm::is_litertlm_path(&cli.model_path) || litertlm_magic {
+        let unsupported = [
+            (cli.check, "--check"),
+            (cli.decide, "--decide"),
+            (cli.profile, "--profile"),
+            (cli.bench && (cli.repl || cli.serve), "--bench with --repl or --serve"),
+        ];
+        if let Some((_, flag)) = unsupported.iter().find(|(set, _)| *set) {
+            eprintln!("error: {flag} is not supported for .litertlm models");
+            process::exit(1);
+        }
+        // `--repl` implies `--chat`, so `--raw` has to win there to keep turns independent.
+        let chat = !cli.raw || (cli.chat && !cli.repl);
+        if let Err(e) = silicon_infer::litertlm::gemma4::run_cli(
+            &cli.model_path,
+            &cli.prompt,
+            cli.system_prompt.as_deref(),
+            chat,
+            cli.repl,
+            cli.serve,
+            cli.hide_thinking || cli.no_think,
+            cli.raw_tags,
+            cli.greedy || (cli.bench && !cli.temp_flag),
+            cli.max_tokens,
+            cli.temp,
+            cli.top_k,
+            cli.top_p,
+            cli.min_p,
+            cli.rep_penalty,
+            cli.seed,
+            cli.stop_strings.clone(),
+            cli.image.as_deref(),
+            &cli.host,
+            cli.port,
+            cli.bench,
+        ) {
+            eprintln!("LiteRT-LM / Gemma 4 inference failed: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let t0 = Instant::now();
     let gguf = GgufFile::open(&cli.model_path, true).unwrap_or_else(|e| {
         eprintln!("Failed to open GGUF '{}': {e}", cli.model_path.display());
@@ -1518,6 +1625,13 @@ fn main() {
     });
     let tok = Tokenizer::from_gguf(&gguf).expect("Tokenizer load failed");
     let mmap = MmapFile::open(&cli.model_path).expect("mmap failed");
+
+    if cli.no_think
+        && cli.chat
+        && ChatTemplate::from_gguf(&gguf).is_ok_and(|t| !t.supports_enable_thinking())
+    {
+        eprintln!("warning: --no-think has no effect; this chat template never reads enable_thinking");
+    }
 
     let mut cli = cli;
     if !cli.raw && (cli.decide || cfg.is_decision()) {
@@ -1534,7 +1648,8 @@ fn main() {
                         port: cli.port,
                         max_ctx: cli.ctx_size,
                         default_max_tokens: cli.max_tokens,
-                        default_effort: cli.reasoning_effort,
+                        default_effort: cli.reasoning_effort.clone(),
+                        enable_thinking: cli.no_think.then_some(false),
                         default_temp: if cli.greedy { 0.0 } else { cli.temp },
                         default_top_k: cli.top_k,
                         default_top_p: cli.top_p,
@@ -1645,6 +1760,9 @@ fn main() {
 
     let mut formatter = ChatStreamFormatter::new(cli.hide_thinking, cli.raw_tags);
     let mut stdout = io::stdout();
+    if cli.chat && ends_in_open_think(&rendered_prompt) {
+        let _ = formatter.start_in_thinking(&mut stdout);
+    }
     let stats = engine.generate_ids(&prompt_ids, cli.max_tokens, &mut sampler, &stop, |_id, piece| {
         if cli.chat {
             let _ = formatter.push(piece, &mut stdout);

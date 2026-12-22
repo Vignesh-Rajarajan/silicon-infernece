@@ -20,7 +20,7 @@ use crate::metal::buffers::{
     alloc_shared, F32ArenaBuilder, F32Slice, IqGrids, MtlBuf, WeightRef, ZeroCopyWeights,
     MAX_PREFILL_CHUNK,
 };
-use crate::metal::device::MetalDevice;
+use crate::metal::device::{gemm_grid, MetalDevice, GEMM_TG_THREADS};
 use crate::metal::MetalTokenStats;
 use crate::mmap::MmapFile;
 use crate::model::qwen35::Qwen35Config;
@@ -1458,12 +1458,8 @@ impl<'a> MetalQwen35Model<'a> {
             set_bytes(enc, &p, 4);
         }
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize {
-                width: n_out.div_ceil(16),
-                height: t_len.div_ceil(64),
-                depth: 1,
-            },
-            size1d(128),
+            gemm_grid(n_out, t_len),
+            size1d(GEMM_TG_THREADS),
         );
     }
 

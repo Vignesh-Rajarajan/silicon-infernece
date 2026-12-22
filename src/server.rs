@@ -16,7 +16,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::chat::{ChatMessage, ChatTemplate, StopCriteria};
+use crate::chat::{
+    ends_in_open_think, ChatMessage, ChatTemplate, ReasoningEffort, StopCriteria,
+};
 use crate::gguf::GgufFile;
 use crate::metal::{AnyMetalModel, AnyMetalState};
 use crate::mmap::MmapFile;
@@ -29,7 +31,9 @@ pub struct ServerConfig {
     pub port: u16,
     pub max_ctx: usize,
     pub default_max_tokens: usize,
-    pub default_effort: Option<f32>,
+    pub default_effort: Option<ReasoningEffort>,
+    /// `--no-think`; a request's `chat_template_kwargs.enable_thinking` overrides it.
+    pub enable_thinking: Option<bool>,
     pub default_temp: f32,
     pub default_top_k: usize,
     pub default_top_p: f32,
@@ -64,13 +68,29 @@ struct ChatCompletionRequest {
     #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
-    reasoning_effort: Option<f32>,
+    reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    chat_template_kwargs: Option<TemplateKwargs>,
+}
+
+impl ChatCompletionRequest {
+    fn enable_thinking(&self) -> Option<bool> {
+        self.chat_template_kwargs.as_ref().and_then(|k| k.enable_thinking)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TemplateKwargs {
+    #[serde(default)]
+    enable_thinking: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ApiMessage {
     role: String,
     content: ApiContent,
+    #[serde(default)]
+    reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +107,15 @@ struct ApiContentPart {
     kind: String,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    image_url: Option<ImageUrlParam>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ImageUrlParam {
+    Text(String),
+    Obj { url: String },
 }
 
 impl ApiContent {
@@ -136,6 +165,10 @@ enum ApiSection {
 
 struct TagRouter {
     section: ApiSection,
+    /// Set by `<|channel>` only: the next piece may be the `thought` channel label.
+    channel_label: bool,
+    /// Set by `</think>` only: the blank lines separating it from the answer are dropped.
+    after_think: bool,
 }
 
 enum RoutedPiece<'a> {
@@ -148,17 +181,24 @@ impl TagRouter {
     fn new() -> Self {
         Self {
             section: ApiSection::Idle,
+            channel_label: false,
+            after_think: false,
         }
     }
 
     fn route<'a>(&mut self, piece: &'a str) -> RoutedPiece<'a> {
+        let label = std::mem::replace(&mut self.channel_label, piece == "<|channel>");
+        if std::mem::replace(&mut self.after_think, piece == "</think>") && piece.trim().is_empty() {
+            return RoutedPiece::Skip;
+        }
         match piece {
-            "<|message_model|>" | "<|content_model_end_sampling|>" => RoutedPiece::Skip,
-            "<|content_thinking|>" | "<think>" => {
+            "<|message_model|>" | "<|content_model_end_sampling|>" | "<|think|>" | "<|turn>"
+            | "<turn|>" => RoutedPiece::Skip,
+            "<|content_thinking|>" | "<think>" | "<|channel>" => {
                 self.section = ApiSection::Thinking;
                 RoutedPiece::Skip
             }
-            "<|content_text|>" | "</think>" => {
+            "<|content_text|>" | "</think>" | "<channel|>" => {
                 self.section = ApiSection::Answer;
                 RoutedPiece::Skip
             }
@@ -167,7 +207,13 @@ impl TagRouter {
                 RoutedPiece::Skip
             }
             other => match self.section {
-                ApiSection::Thinking => RoutedPiece::Reasoning(other),
+                ApiSection::Thinking => {
+                    if label && other.trim() == "thought" {
+                        RoutedPiece::Skip
+                    } else {
+                        RoutedPiece::Reasoning(other)
+                    }
+                }
                 ApiSection::Answer | ApiSection::Idle => RoutedPiece::Content(other),
             },
         }
@@ -178,6 +224,13 @@ struct HttpRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+}
+
+/// Fits a ~48 MB image after base64 expansion.
+const MAX_BODY_BYTES: usize = 64 << 20;
+
+fn api_error(message: &str, kind: &str) -> String {
+    json!({ "error": { "message": message, "type": kind } }).to_string()
 }
 
 fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> {
@@ -207,6 +260,11 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
         }
     }
 
+    if content_length > MAX_BODY_BYTES {
+        let err = api_error(&format!("request body exceeds {MAX_BODY_BYTES} bytes"), "invalid_request_error");
+        write_json_response(stream, 413, "Payload Too Large", &err)?;
+        return Ok(None);
+    }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader.read_exact(&mut body)?;
@@ -418,14 +476,15 @@ fn handle_chat_completions(
         return;
     }
 
+    let thinking = parsed.enable_thinking().or(srv_cfg.enable_thinking);
     let chat_msgs: Vec<ChatMessage> = parsed
         .messages
         .into_iter()
-        .map(|m| ChatMessage::new(m.role, m.content.into_text()))
+        .map(|m| ChatMessage::new(m.role, m.content.into_text()).with_reasoning(m.reasoning_content))
         .collect();
-    let effort = parsed.reasoning_effort.or(srv_cfg.default_effort);
+    let effort = parsed.reasoning_effort.as_ref().or(srv_cfg.default_effort.as_ref());
     let rendered = match tmpl {
-        Some(t) => match t.render(&chat_msgs, effort) {
+        Some(t) => match t.render_with(&chat_msgs, effort, thinking) {
             Ok(s) => s,
             Err(e) => {
                 let err = json!({
@@ -542,6 +601,9 @@ fn handle_chat_completions(
     let mut reasoning_acc = String::new();
     let mut content_acc = String::new();
     let mut router = TagRouter::new();
+    if ends_in_open_think(&rendered) {
+        router.route("<think>");
+    }
     let mut completion_tokens = 0usize;
     let mut decode_fwds = 0usize;
     let mut finish_reason = "length";
@@ -696,4 +758,372 @@ fn handle_chat_completions(
         finish_reason,
         if client_disconnected { " [disconnected]" } else { "" },
     );
+}
+
+/// OpenAI-compatible server for a resident Gemma 4 `.litertlm` Core AI engine.
+#[allow(clippy::too_many_arguments)]
+pub fn run_litertlm_server(
+    engine: &mut crate::litertlm::gemma4::Gemma4Engine,
+    host: &str,
+    port: u16,
+    default_max_tokens: usize,
+    greedy: bool,
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    rep_penalty: f32,
+    seed: u64,
+) -> io::Result<()> {
+    let addr = format!("{host}:{port}");
+    let listener = TcpListener::bind(&addr)?;
+    eprintln!("Gemma 4 Core AI server listening on http://{addr}");
+    eprintln!("  POST http://{addr}/v1/chat/completions");
+    for incoming in listener.incoming() {
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let req = match read_http_request(&mut stream) {
+            Ok(Some(r)) => r,
+            _ => continue,
+        };
+        if req.method == "OPTIONS" {
+            let _ = write_cors_preflight(&mut stream);
+            continue;
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => {
+                let body = json!({ "status": "ok", "model": "gemma-4-E2B-skyfall", "arch": "litertlm" }).to_string();
+                let _ = write_json_response(&mut stream, 200, "OK", &body);
+            }
+            ("GET", "/v1/models") => {
+                let body = json!({
+                    "object": "list",
+                    "data": [{ "id": "gemma-4-E2B-skyfall", "object": "model", "owned_by": "silicon-infer" }]
+                })
+                .to_string();
+                let _ = write_json_response(&mut stream, 200, "OK", &body);
+            }
+            ("POST", "/v1/chat/completions") => {
+                if let Err(e) = handle_litertlm_chat(
+                    engine,
+                    &req.body,
+                    &mut stream,
+                    default_max_tokens,
+                    greedy,
+                    temp,
+                    top_k,
+                    top_p,
+                    min_p,
+                    rep_penalty,
+                    seed,
+                ) {
+                    // `InvalidInput` is reserved for problems with the request itself.
+                    let _ = if e.kind() == io::ErrorKind::InvalidInput {
+                        let err = api_error(&e.to_string(), "invalid_request_error");
+                        write_json_response(&mut stream, 400, "Bad Request", &err)
+                    } else {
+                        let err = api_error(&e.to_string(), "server_error");
+                        write_json_response(&mut stream, 500, "Internal Server Error", &err)
+                    };
+                }
+            }
+            _ => {
+                let body = json!({ "error": { "message": "unknown endpoint", "type": "invalid_request_error" } }).to_string();
+                let _ = write_json_response(&mut stream, 404, "Not Found", &body);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_litertlm_chat(
+    engine: &mut crate::litertlm::gemma4::Gemma4Engine,
+    body: &[u8],
+    stream: &mut TcpStream,
+    default_max_tokens: usize,
+    greedy: bool,
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    rep_penalty: f32,
+    seed: u64,
+) -> io::Result<()> {
+    let parsed: ChatCompletionRequest =
+        serde_json::from_slice(body).map_err(|e| bad_request(format!("Invalid JSON body: {e}")))?;
+    if parsed.messages.is_empty() {
+        return Err(bad_request("`messages` must be a non-empty array"));
+    }
+    let thinking = parsed.enable_thinking();
+    let (msgs, image_url) = split_image(parsed.messages)?;
+    match image_url {
+        Some(url) => {
+            engine.set_image(&load_image_url(&url)?)?;
+        }
+        None => engine.clear_image(),
+    }
+    let rendered = match engine.template.as_ref() {
+        Some(t) => t
+            .render_with(&msgs, parsed.reasoning_effort.as_ref(), thinking)
+            .map_err(|e| bad_request(format!("Chat template render failed: {e}")))?,
+        None => msgs.iter().map(|m| m.content.clone()).collect::<Vec<_>>().join("\n"),
+    };
+    let ids = engine.encode_prompt(&rendered, true);
+    let max_tokens = parsed
+        .max_completion_tokens
+        .or(parsed.max_tokens)
+        .unwrap_or(default_max_tokens);
+    let temp = parsed.temperature.unwrap_or(if greedy { 0.0 } else { temp });
+    let rep_penalty = parsed.repetition_penalty.unwrap_or(rep_penalty);
+    let mut sampler = if temp <= 0.0 {
+        let mut s = Sampler::greedy();
+        s.rep_penalty = rep_penalty;
+        s
+    } else {
+        Sampler::new(
+            temp,
+            parsed.top_k.unwrap_or(top_k),
+            parsed.top_p.unwrap_or(top_p),
+            parsed.min_p.unwrap_or(min_p),
+            rep_penalty,
+            parsed.seed.unwrap_or(seed),
+        )
+    };
+    let stop_strings = parsed.stop.map(StopParam::into_vec).unwrap_or_default();
+    let mut stop = StopCriteria::default_for_tokenizer(&engine.tokenizer, stop_strings);
+    stop.stop_token_ids
+        .extend(engine.metadata.stop_token_ids.iter().map(|&id| id as u32));
+    stop.stop_token_ids.extend(engine.tokenizer.token_id("<turn|>"));
+
+    let do_stream = parsed.stream.unwrap_or(false);
+    let model = parsed.model.unwrap_or_else(|| "gemma-4-E2B-skyfall".into());
+    let created = unix_timestamp();
+    let id = format!("chatcmpl-litertlm-{created}");
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+        })
+    };
+
+    let mut router = TagRouter::new();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut started = false;
+    let mut connected = true;
+    let result = engine.generate(&ids, max_tokens, &mut sampler, &stop, |_tok, piece| {
+        // Headers wait for the first token so prefill errors can still use a proper status.
+        if do_stream && !started {
+            started = true;
+            connected = write_sse_headers(stream).is_ok()
+                && write_sse_event(stream, &chunk(json!({ "role": "assistant" }), None).to_string()).is_ok();
+        }
+        let (key, text, acc) = match router.route(piece) {
+            RoutedPiece::Skip => return connected,
+            RoutedPiece::Reasoning(s) => ("reasoning_content", s, &mut reasoning),
+            RoutedPiece::Content(s) => ("content", s, &mut content),
+        };
+        if do_stream {
+            connected = connected && write_sse_event(stream, &chunk(json!({ key: text }), None).to_string()).is_ok();
+        } else {
+            acc.push_str(text);
+        }
+        connected
+    });
+    let stats = match result {
+        Ok(s) => s,
+        Err(e) if started => {
+            // The 200 status is already on the wire; report the failure in-band.
+            return write_sse_event(stream, &api_error(&e.to_string(), "server_error"));
+        }
+        Err(e) => return Err(e),
+    };
+    if !connected {
+        return Ok(());
+    }
+
+    let finish = if stats.stopped { "stop" } else { "length" };
+    let usage = Usage {
+        prompt_tokens: stats.prompt_tokens,
+        completion_tokens: stats.generated_tokens,
+        total_tokens: stats.prompt_tokens + stats.generated_tokens,
+    };
+    if do_stream {
+        if !started {
+            write_sse_headers(stream)?;
+        }
+        let mut last = chunk(json!({}), Some(finish));
+        last["usage"] = json!(usage);
+        // The client may hang up after the last token; that is not a server error.
+        let _ = write_sse_event(stream, &last.to_string());
+        let _ = write_sse_event(stream, "[DONE]");
+        return Ok(());
+    }
+    let mut msg = json!({ "role": "assistant", "content": content });
+    if !reasoning.is_empty() {
+        msg["reasoning_content"] = json!(reasoning);
+    }
+    let resp = json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{ "index": 0, "message": msg, "finish_reason": finish }],
+        "usage": usage
+    });
+    let _ = write_json_response(stream, 200, "OK", &resp.to_string());
+    Ok(())
+}
+
+fn bad_request(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+/// Flatten API messages to text, leaving `<|image|>` where the image goes, and return its URL.
+fn split_image(messages: Vec<ApiMessage>) -> io::Result<(Vec<ChatMessage>, Option<String>)> {
+    let mut image = None;
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        let text = match m.content {
+            ApiContent::Text(s) => s,
+            ApiContent::Null => String::new(),
+            ApiContent::Parts(parts) => {
+                let mut text = String::new();
+                for p in parts {
+                    match (p.kind.as_str(), p.text, p.image_url) {
+                        ("text", Some(t), _) => text.push_str(&t),
+                        ("image_url", _, Some(url)) => {
+                            let url = match url {
+                                ImageUrlParam::Text(s) => s,
+                                ImageUrlParam::Obj { url } => url,
+                            };
+                            if image.replace(url).is_some() {
+                                return Err(bad_request("only one image per request is supported"));
+                            }
+                            text.push_str("<|image|>");
+                        }
+                        (kind, _, _) => {
+                            return Err(bad_request(format!("unsupported or incomplete content part '{kind}'")))
+                        }
+                    }
+                }
+                text
+            }
+        };
+        out.push(ChatMessage::new(m.role, text).with_reasoning(m.reasoning_content));
+    }
+    Ok((out, image))
+}
+
+/// Load an `image_url`: a base64 `data:` URL, a `file://` URL, or a local path.
+fn load_image_url(url: &str) -> io::Result<crate::litertlm::vision::RgbImage> {
+    use crate::litertlm::vision::{decode_rgb, load_rgb};
+    let as_bad_request = |e: io::Error| match e.kind() {
+        io::ErrorKind::InvalidData => bad_request(e.to_string()),
+        _ => e,
+    };
+    if let Some(rest) = url.strip_prefix("data:") {
+        let data = rest
+            .split_once(',')
+            .filter(|(meta, _)| meta.ends_with(";base64"))
+            .ok_or_else(|| bad_request("data: image URLs must be base64-encoded"))?
+            .1;
+        let bytes = decode_base64(data).ok_or_else(|| bad_request("invalid base64 in image URL"))?;
+        return decode_rgb(&bytes).map_err(as_bad_request);
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Err(bad_request(
+            "http(s) image URLs are not fetched; send the image as a base64 data: URL",
+        ));
+    }
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    load_rgb(std::path::Path::new(path)).map_err(as_bad_request)
+}
+
+/// Standard-alphabet base64 with optional padding; `None` if malformed.
+fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=').as_bytes();
+    if s.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for group in s.chunks(4) {
+        let mut v = 0u32;
+        for &c in group {
+            let d = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            v = v << 6 | d as u32;
+        }
+        v <<= 6 * (4 - group.len());
+        out.extend_from_slice(&v.to_be_bytes()[1..group.len()]);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn messages(v: serde_json::Value) -> Vec<ApiMessage> {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn only_the_channel_label_thought_is_dropped() {
+        let reasoning = |pieces: &[&str]| {
+            let mut router = TagRouter::new();
+            let mut out = String::new();
+            for p in pieces {
+                if let RoutedPiece::Reasoning(s) = router.route(p) {
+                    out.push_str(s);
+                }
+            }
+            out
+        };
+        assert_eq!(reasoning(&["<|channel>", "thought", "\n", "A", " thought"]), "\nA thought");
+        assert_eq!(reasoning(&["<think>", "thought"]), "thought");
+    }
+
+    #[test]
+    fn base64_handles_every_padding_length() {
+        for (enc, dec) in [("", ""), ("Zg==", "f"), ("Zm8=", "fo"), ("Zm9v", "foo"), ("Zm9vYg", "foob")] {
+            assert_eq!(decode_base64(enc).unwrap(), dec.as_bytes());
+        }
+        assert!(decode_base64("Zm9vY").is_none());
+        assert!(decode_base64("Zm 9").is_none());
+    }
+
+    #[test]
+    fn image_part_becomes_a_placeholder_in_order() {
+        let (msgs, url) = split_image(messages(json!([{ "role": "user", "content": [
+            { "type": "text", "text": "a" },
+            { "type": "image_url", "image_url": { "url": "data:x" } },
+            { "type": "text", "text": "b" }
+        ]}])))
+        .unwrap();
+        assert_eq!(msgs[0].content, "a<|image|>b");
+        assert_eq!(url.as_deref(), Some("data:x"));
+    }
+
+    #[test]
+    fn bad_images_are_request_errors() {
+        let image = json!({ "type": "image_url", "image_url": "data:x" });
+        let two = messages(json!([{ "role": "user", "content": [image, image] }]));
+        assert_eq!(split_image(two).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        for url in ["https://example.com/a.png", "data:image/png,abc", "data:image/png;base64,!!"] {
+            assert_eq!(load_image_url(url).err().unwrap().kind(), io::ErrorKind::InvalidInput, "{url}");
+        }
+    }
 }

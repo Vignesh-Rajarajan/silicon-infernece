@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::chat::ReasoningEffort;
 use crate::gguf::GgufFile;
 use crate::model::kv_cache::DEFAULT_MAX_CTX;
 
@@ -223,7 +224,7 @@ pub struct RuntimeConfig {
     pub port: Option<u16>,
     pub max_tokens: Option<usize>,
     pub system_prompt: Option<String>,
-    pub reasoning_effort: Option<f32>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub temp: Option<f32>,
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,

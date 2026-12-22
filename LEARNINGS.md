@@ -602,6 +602,186 @@ Running `NVIDIA-Nemotron-3.5-Decision-8B-Q5_K_M.gguf` (6.06 GB, 309 tensors, 34 
 
 ---
 
+## Stage 13: Running Gemma 4 E2B Skyfall from a `.litertlm` Bundle on Core AI
+
+Skyfall runs `gemma-4-E2B-skyfall_coreai_4k.litertlm` through LiteRT-LM with `--backend=npu --vision-backend=gpu --audio-backend=cpu` and a 4096-token cache. `silicon-infer` keeps the existing GGUF engines unchanged and adds a native path for the same 15-section container.
+
+### 13.1 The decoder is an Apple Core AI `.aimodel`, not TFLite weights
+- Section `[11]` wraps an `LCAI` payload: 32-byte `main.hash`, then the Core AI blob (prefix + `MLIR22` bytecode), then pretty-printed `metadata.json`.
+- Slicing from the `MLIR22` magic drops the container prefix and Core AI rejects the bytecode (`bytecode version 3212 is newer than the current version 6`).
+- Load with `AIModel(contentsOf:options:)` and `SpecializationOptions(preferredComputeUnitKind: .neuralEngine)`. First specialization is ~30–40 s; later processes reuse `~/Library/Caches/silicon-infer/coreai/`.
+
+### 13.2 FlatBuffer table offsets are signed
+- LITERTLM / TFLite tables store a signed soffset to the vtable. Casting that `i32` to `usize` made a negative offset look like a huge forward jump (`FlatBuffer truncated while reading vtable`).
+- `vtable = table - soffset` must use signed arithmetic.
+
+### 13.3 Front-end graphs stay TFLite; decode is ANE
+- INT2 token embeddings and 35 INT4 PLE tables are looked up row-by-row so the 1.5 GB PLE section is never fully dequantized to f32.
+- Aux signatures (`prefill_rope_128`, `prefill_mask_128`, `prefill_cache_update_128`, and the decode twins) produce the RoPE, masks, and dual F16 KV updates the Core AI `prefill_128` / `decode` entrypoints expect.
+- `prefill_128` emits KV slices and no logits, so the last prompt token is decoded to obtain the first sample.
+- Empty TFLite buffers are activations, not constants. RESHAPE may omit the shape tensor and keep the new shape in builtin options.
+
+### 13.4 Vision: the OOM hid a correctness bug
+- Path: resize so both sides are multiples of 48 px within the 2520-patch budget, split into 16 px patches, run `vision_280`, pool 3 x 3 patches into one 768-d soft token, project to 1536-d with the adapter, then overwrite the `<|image|>` embeddings before Core AI prefill.
+- Small images are upscaled to the same budget, so a 64 x 64 PNG costs as much as a screenshot.
+- `vision_280` runs 16 attention layers over 2520 patches, so each `[12, 2520, 2520]` f32 score tensor is ~305 MB. Keeping every intermediate until the end of the graph was most likely what got the process killed (exit 137). Freeing tensors after their last consumer let it finish, at a 6.2 GB peak.
+- The first run that finished was still wrong: a solid blue square was "blue and white, with some purple and yellow/gold", with 267 soft tokens where a square image must give 16 x 16 = 256. Three op semantics were off:
+  - `QUANTIZE` stored raw int8, but `FULLY_CONNECTED` / `DEQUANTIZE` ignored the scale. Quantized activations are now f32 snapped to (and saturated at) their integer grid.
+  - Int32 `DIV` ran as float division, so pooling indices were fractional.
+  - `SIGN(0)` returned 1 because Rust's `0.0f32.signum()` is `1.0`.
+- Image soft-token positions look up per-layer embeddings with the `<pad>` id (0 in this tokenizer), not the `<|image|>` id. The reference Gemma code replaces every multimodal position with `pad_token_id` before the embedding and per-layer lookups, then scatters the vision features into the main embeddings.
+- The reference processor resizes with bicubic and antialiasing. Our resize now widens the bicubic filter when shrinking, like Pillow and torchvision; a 1 px checkerboard downscaled 8x becomes mid gray.
+- Weights are views of the mmap and int8 matrices are expanded one op at a time, instead of section copy + interned copy + permanently cached f32 copy. Ops reuse a buffer when they hold its last reference.
+- Matrix products go through Accelerate `cblas_sgemm`. Broadcast, slice, and transpose work on rows instead of allocating coordinates per element.
+
+### 13.5 Measured (release, warm Core AI cache, 16 GB Mac)
+| | Before | After |
+|---|---|---|
+| Vision encode (`vision_280`) | 107 s | ~2.6 s |
+| Peak footprint with `--image` | 6.2 GB | 1.8-2.1 GB |
+| Decode | 1.23 tok/s | ~29.5 tok/s (`--bench`, 3 runs); ~46 after 13.10 |
+| `.litertlm` parse | 8.7 s | ~0.1 s (reuses the extracted `.aimodel`) |
+
+Decode sped up because each token no longer copies the KV caches (~32 MB) on every hand-off to and from the interpreter, or the 262,144-entry scale and zero-point tables of all 35 PLE tensors. These were fixed together, so their individual shares were not measured.
+
+### 13.6 Debugging lessons
+- **Finishing is not passing.** The liveness build exited 0 with a fluent, partly right answer ("blue"). Checking it against the actual pixels exposed the bug.
+- **Find an exact invariant.** The soft-token count follows from the image size alone (square: 256, 2:1: 11 x 23 = 253), so 267 proved the integer path was broken without a reference implementation.
+- **Use a test image with structure.** A solid color cannot reveal scrambled patch order; a red circle on the left and a green square on the right can.
+- **Dump the graph before optimizing.** Listing ops with dtypes showed the int8 activations and integer `DIV` that the interpreter was mishandling.
+- **Fail on what is unsupported.** Fused activations, non-axis-0 quantization, and out-of-range slices now return errors instead of plausible numbers.
+
+### 13.7 Compared with LiteRT
+`examples/litertlm_vision_dump` writes our patches, encoder features, embeddings, and EOI vector; `scripts/litert_vision_parity.py` runs the same `vision_280`, `vision_adapter_280`, and `eoi` sections through Google's `ai-edge-litert` on the same patches.
+
+| shapes image, budget 280 | cosine mean | cosine min | relative error |
+|---|---|---|---|
+| encoder features (768-d) | 0.9874 | 0.9380 | 0.160 |
+| embeddings after adapter (1536-d) | 0.9661 | 0.7955 | 0.253 |
+| our adapter vs LiteRT adapter on the same features | 1.0000 | 1.0000 | 0.000 |
+| EOI | 1.0000 | 1.0000 | 0.000 |
+
+- The adapter and EOI match LiteRT exactly, and both sides return the same soft-token count. All of the difference is in the int8 encoder, and the adapter, whose RMSNorm divides by the feature norm, widens it.
+- Disabling XNNPACK in LiteRT leaves the gap unchanged, so it is not a delegate effect. Switching our rounding from ties-away to ties-even changed individual features but not the overall gap.
+- Likely cause: our int8 matmuls dequantize to f32 and accumulate exactly in f32, while LiteRT's kernels accumulate in int32 and requantize with fixed-point multipliers whose rounding differs between kernels. This has not been isolated to a single op.
+- The answers stay correct on the test images with either rounding.
+
+### 13.8 Verified and still open
+- Verified: both test images, the "Paris" text prompt, and `cargo test --offline --all-targets` with `SILICON_INFER_LITERTLM_MODEL` set (`decode_parity` stays ignored).
+- `--serve` accepts base64 `data:`, `file://`, and local-path images, streams SSE, reports `finish_reason: "length"`, and returns 400 for bad images, several images, or `http(s)` URLs.
+- Matching LiteRT's int32 accumulation would make the encoder bit-comparable, but it is a kernel rewrite with no observed effect on answers.
+- Vision runs on the CPU with no Metal path.
+- A synthetic 3,065-token accessibility-tree prompt returns the right element id. Skyfall's own decide/verify prompts have not been checked. Audio and MTP sections are out of scope.
+- `reasoning_content` from `--serve` is covered by a unit test only, not by a live request.
+
+### 13.9 A second pass: gaps that passing tests did not show
+| Symptom | Cause | Fix |
+|---|---|---|
+| The REPL forgot your name one turn later | Each turn rendered only the current line | Keep the messages and re-render all of them |
+| Any chat with an assistant turn failed to render | The template calls Python's `str.split`, which minijinja lacks | Provide `split` through the unknown-method callback |
+| "thought" vanished from reasoning text | Every piece equal to `thought` was treated as the channel label | Drop it only straight after `<\|channel>` |
+| A literal `<eos>` in the answer | The stop token was sent to the printer | Stop before emitting |
+| Repetition penalty barely worked | The sampler saw the prompt but not the generated tokens | Pass prompt + generated |
+| Raw prompts began with a stray `▁` | We ignored the bundle's `add_dummy_prefix = 0` | Read it from `NormalizerSpec` |
+
+- **Fallbacks hide bugs.** A failed template render silently became plain user text. Turning that into an error is what makes failures like the missing `split` visible.
+- **Why the REPL re-prefills.** The template strips old reasoning, so the new prompt stops matching the cached one, and the 544-slot local ring cannot be rolled back. At ~2,800 tok/s, re-running 3,000 tokens costs about 1 s.
+- **RoPE and masks now have an independent check.** Global RoPE is 512 wide with theta 1e6 and rotates only the first 64 frequencies; local is 256 wide with theta 1e4 and rotates all 128. A local query sees the last 512 positions of the 544-slot ring.
+
+Where one decode step went at this point (`--bench`, warm runs; 13.10 removes most of the overhead):
+
+| Front-end (embedder, PLE, RoPE, masks) | Core AI call | KV update |
+|---|---|---|
+| 0.14 ms | ~28.3 ms | ~5.1 ms |
+
+The Core AI time includes copying ~32 MB of KV cache into new `NDArray`s on every token; 13.10 measures and removes that.
+
+### 13.10 Stop moving the KV cache: 33 -> 46 tok/s
+Each token adds a few KB to the caches, but the engine moved all ~32 MB of them twice per token.
+
+| Per decode step (100 tokens, 3 interleaved runs) | Before | After |
+|---|---|---|
+| KV update | ~4.7 ms | 0.02 ms |
+| Core AI call | ~25.1 ms | ~21.4 ms |
+| Whole step, p50 | ~29.6 ms | ~21.3 ms |
+| Decode | ~33 tok/s | ~46 tok/s |
+| Peak footprint (short text run) | ~1.6 GB | 0.52 GB |
+
+1. **Write in place.** The bundle's `*_cache_update` graphs copy each cache and then `SELECT` over every slot. `write_kv_cache` writes only the new K rows and V columns: slot `pos % 544` in the local ring, slot `pos` in the global cache. A test compares it with the bundle's own graphs, including ring wrap and partly valid chunks.
+2. **Share memory the runtime can use directly.** Core AI call, p50 per step:
+
+| How the caches are passed | Core AI call |
+|---|---|
+| New `NDArray`s on every call (before) | ~24.7 ms |
+| View over ordinary Rust memory, 16 KB-aligned or not | ~24.2 ms |
+| View over a no-copy `MTLBuffer` | ~24.1 ms |
+| Persistent `NDArray`s | ~21.2 ms |
+| **`IOSurface`** (shipped) | **~21.2 ms** |
+
+- **"Zero-copy" in your code is not zero-copy end to end.** A view over our own memory removed our memcpy and saved almost nothing, probably because the runtime then makes its own copy. Time the whole call, not the part you deleted.
+- An `IOSurface` must be shaped like the tensor (width = last dimension). A flat byte layout crashed.
+- The graph clamps a global chunk to start at `4096 - T`, so it would shift a chunk that starts later. Our chunks start at multiples of 128 and never reach that case.
+- Greedy output matched the old build on a short prompt, a UI tree of 3,073 tokens, an image, and a run past the 544-slot ring.
+
+### 13.11 Regression check across every local model
+Last commit vs. this working tree, order old-new-new-old, same machine (M2, 8-core GPU):
+
+| Model | Old | New | Output |
+|---|---|---|---|
+| Nemotron Decision 8B, 155-token `--decide` (GPU time) | 3.38 / 3.35 s | 3.35 / 3.37 s | identical |
+| Inkling-2-Mini decode, GPU p50 | 61.2 / 58.3 ms | 60.0 / 61.3 ms | identical |
+| Qwen3.8-27B decode, GPU p50 | 224.8 / 225.6 ms | 225.9 / 225.1 ms | identical |
+
+- No regression. One Inkling run had a much slower wall clock (8.5 tok/s) with a normal GPU p50; the machine had ~2.7 GB in swap, so compare GPU p50 rather than a single tok/s figure.
+- **The check found an older bug.** Qwen `--chat` fails in both builds: its template calls `startswith`, which minijinja lacks. Earlier Qwen checks used raw prompts, so chat mode was never exercised.
+- **Why Qwen is slower than Inkling at a similar file size.** Inkling is a mixture of experts and reads ~2.4 GB per token; Qwen is dense and reads ~8.0 GB. Both sustain 35-40 GB/s, so bytes per token explain nearly all of the gap.
+- **Prefill cost moves in 32-token steps.** Qwen takes 2.45 s for 18 tokens and 2.54 s for 26. Nemotron and Qwen prefill both work out to roughly 0.7 TFLOPS, which points at the shared `gemm_*` kernels as the next target.
+
+### 13.12 Making Qwen chat work, and thinking less
+- Qwen's template needed `startswith` / `endswith`. It takes effort as a word (`low`, `medium`, `high`, `xhigh`) and **defaults to `xhigh`**, while Inkling's takes a float. `--effort` now accepts both, and `--no-think` turns thinking off.
+- `--hide-thinking` only hides text on GGUF models; the tokens are still generated. At ~4.4 tok/s, `--no-think` is the largest speedup a user will feel.
+- Qwen's prompt already ends with `<think>`, so the model never emits the opening tag. The stream has to start in the thinking state or reasoning is shown as the answer.
+- **History format decides whether the cache is reused.** Qwen's recurrent state cannot rewind, so the new prompt must start with exactly the cached tokens. Storing raw output as `content` duplicated the thinking markup and re-read all 118 tokens on turn 2; storing `reasoning_content` separately cut that to 17.
+
+### 13.13 Benchmark against llama.cpp on the same machine and files
+| | Ours | llama.cpp (build 12977) |
+|---|---|---|
+| Nemotron 8B, 155 tokens | 46 tok/s | 114 tok/s |
+| Qwen 27B prefill, 26 tokens | 10.2 tok/s | 28.6 tok/s |
+| Qwen 27B decode | 4.4 tok/s | 5.0 tok/s |
+| Inkling prefill, 64 tokens | 46.5 tok/s | 61.9 tok/s |
+| Inkling decode | 16.7 tok/s | 12.0 tok/s |
+
+- "Is 3.2 s too slow?" could not be answered by looking at our own numbers. A reference on the same hardware showed the model needs about 1.4 s.
+- Why our GEMM is slower, from reading both kernels: 16 x 64 tiles against 64 x 32 (half the matrix work per barrier), 4 weights unpacked per thread against 16, and two of four simdgroups idle when a chunk has 32 tokens or fewer.
+
+### 13.14 Rewriting the shared GEMM: Nemotron 3.31 s -> 1.70 s
+Replaces the 16 x 64 kernel of 8.2A. The tile design follows llama.cpp's `kernel_mul_mm`.
+
+| Prefill, GPU time | Before | After |
+|---|---|---|
+| Nemotron `--decide`, 155 tokens | 3,308 ms | ~1,700 ms (91 tok/s) |
+| Qwen 27B, 18 tokens | ~2,450 ms | ~1,055 ms |
+| Qwen 27B, 59 tokens | 3,578 ms | 2,034 ms |
+| Qwen 27B, 95 tokens | 6,185 ms | 3,112 ms (30.5 tok/s) |
+| Inkling, 22 tokens | ~635 ms | ~560 ms |
+| Inkling, 100 tokens | 2,353 ms | 2,176 ms |
+
+- **New tile:** 64 rows x 32 tokens, 8 accumulators per simdgroup, operands staged as contiguous 8x8 tiles, full tiles stored straight to device memory. Twice the matrix work for the same two barriers.
+- **Unpacking 16 weights per thread** paid off only for K-quants. GFLOPS at T = 64: `Q5_K` 1148 -> 1667, `Q6_K` 1212 -> 1582, `Q4_K` 1384 -> 1711, `Q2_K` 1707 -> 1819.
+- **Rejected:** the same idea for the IQ formats and `Q8_0` changed speed by about 2% or less, so it was removed.
+- `simdgroup_barrier(mem_none)` between matrix loads gave 1-10%.
+- Every benchmarked format and size got faster, so there is one kernel and no second path. A new test compares all 24 formats with the CPU at odd sizes.
+- Output is identical on all four local models, and decode speed is unchanged.
+
+**Still open**
+- llama.cpp remains ahead on prefill: 114 vs ~91 tok/s on Nemotron, 37 (64 tokens) vs ~30 (95 tokens) on Qwen. By estimate GEMM is still 85-90% of prefill time.
+- Small chunks waste work: 18 tokens run at about half the 64-token rate.
+- Inkling prefill is now limited by its MoE kernels, which were not changed.
+- **GPU time is not what a one-shot user waits for.** Nemotron `--decide` takes ~7.4 s of wall time for 1.7 s of GPU work. The rest is probably the first-commit wiring of the mmap'd weights (7.2), but it was not measured here. `--serve` and `--repl` pay it once.
+
+---
+
 ## Quick Study Map (Topics Worth Reading Deeper)
 If you want to go deeper into any of the foundations we used above, these are the exact search terms / textbook topics:
 1. **Unified Memory & Zero-Copy I/O**: POSIX `mmap`, macOS 16 KB VM pages, Metal `MTLResourceStorageModeShared` & `newBufferWithBytesNoCopy`, cold page wiring vs warm GPU time.

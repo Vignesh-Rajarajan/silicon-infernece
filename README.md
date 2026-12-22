@@ -27,7 +27,7 @@ Measured on one **16 GB Apple M2 MacBook Air** (100 GB/s unified memory, F16 KV 
 | active weights read per decode token | `~2.4 GB` (8/128 experts) | `~8.0 GB` (dense) | single-pass bidirectional (`--decide`) |
 | Metal decode (1-cmd-buffer, warm) | **`16.72 tok/s`** (`59.8 ms/tok`) | **`4.49 tok/s`** (`222.6 ms/tok`) | N/A (single-pass readout) |
 | sustained memory bandwidth | `40.1 GB/s` (~40% M2 peak) | `36.0 GB/s` (~36% M2 peak) | — |
-| Metal prefill / bidirectional pass (GPU) | **`46.5 tok/s`** (64-tok chunk) / `0.70 s` (25 tok) | **`10.2 tok/s`** (`2.54 s`, 26 tok) | **`3.21 s`** GPU (141-tok `--decide`, ~43.9 tok/s) |
+| Metal prefill / bidirectional pass (GPU) | `~46 tok/s` (100 tok) / `0.56 s` (22 tok) | **`30.5 tok/s`** (95 tok) / `1.06 s` (18 tok) | **`1.70 s`** GPU (155-tok `--decide`, ~91 tok/s) |
 | cold first-commit wall TTFT (`mmap` wiring) | `~7.9 s` (25 tok) | `~10.5 s` (26 tok) | `~8.7–9.3 s` (141 tok) |
 | CPU (8 threads, `--emu` integer `vec_dot`) | `~2.46 tok/s` | — | supported (`--backend cpu --decide`) |
 | parity vs. CPU / `llama.cpp` | **32/32 greedy**, `logits_cos = 1.000000` | **4/4 greedy**, `logits_cos = 1.000000` | **141/141 tok**, `logits_cos = 1.000000`, `~1e-6` prob vs `libllama` |
@@ -43,6 +43,7 @@ Measured on one **16 GB Apple M2 MacBook Air** (100 GB/s unified memory, F16 KV 
   - Works with Xcode Command Line Tools alone: `build.rs` tries AOT `xcrun metal` compilation first and falls back seamlessly to runtime `newLibraryWithSource` (~150 ms).
   - CPU execution (`--backend cpu`) builds and runs on any platform.
 - A supported GGUF model file (`inkling2_loop`, `llama`, `qwen2`, `qwen3`, `qwen35`, `mistral`, `mistral3`, `smollm`, or `phi3`).
+- Optional: a Gemma 4 E2B `.litertlm` bundle (Skyfall / Core AI 4k) on macOS 27+ for native Apple Neural Engine decode. Skyfall itself runs this file with LiteRT-LM (`--backend=npu --vision-backend=gpu --audio-backend=cpu`, 4096 tokens); `silicon-infer` loads the same container directly through Core AI + TFLite front-ends.
 
 ---
 
@@ -100,6 +101,22 @@ Starts a zero-dependency local server with SSE streaming, `reasoning_content` se
 ```bash
 cargo run --release -- --serve --host 127.0.0.1 --port 8080
 ```
+
+#### Gemma 4 E2B `.litertlm` (Core AI / ANE)
+Same Skyfall bundle, native path (no LiteRT-LM dylibs). First load specializes the decoder for this Mac (~30–40 s) and caches the `.aimodel` under `~/Library/Caches/silicon-infer/coreai/`.
+
+```bash
+cargo run --release -- -m /path/to/gemma-4-E2B-skyfall_coreai_4k.litertlm \
+  --chat --greedy --hide-thinking -p "What is the capital of France?"
+
+# Optional screenshot / UI grounding
+cargo run --release -- -m /path/to/gemma-4-E2B-skyfall_coreai_4k.litertlm \
+  --chat --image /path/to/screenshot.png -p "What is on the screen?"
+```
+
+`--repl` keeps the conversation (`/clear`, `/thinking`, `/exit`), and `--bench` splits each decode step into front-end, Core AI, and KV update time. `--check`, `--decide`, and `--profile` are GGUF-only.
+
+The vision encoder runs on the CPU (~3 s per image, ~2 GB peak). With `--serve`, `image_url` accepts a base64 `data:` URL, a `file://` URL, or a local path (one image per request); `http(s)` URLs are not fetched.
 
 Endpoints:
 - `GET /health`
@@ -176,7 +193,7 @@ All options can be set via CLI flags, `SILICON_INFER_*` environment variables (l
 | `--port <N>` | `SILICON_INFER_PORT` | `port` | `8080` | Bind port for `--serve` |
 | `-n, --max-tokens <N>` | `SILICON_INFER_MAX_TOKENS` | `max_tokens` | `64` (`1024` REPL/serve, `32` check) | Maximum tokens to generate |
 | `--system <text>` | `SILICON_INFER_SYSTEM` | `system_prompt` | none | Optional system message |
-| `--effort <f>` | `SILICON_INFER_EFFORT` | `reasoning_effort` | template default | Reasoning effort (`0.0..0.99`) |
+| `--effort <f>` | `SILICON_INFER_EFFORT` | `reasoning_effort` | template default | Reasoning effort: `0.0..0.99` (Inkling) or `low`, `medium`, `high`, `xhigh` (Qwen; its default is `xhigh`) |
 | `--temp <f>` | `SILICON_INFER_TEMP` | `temp` | `0.7` | Sampling temperature (`--greedy` overrides) |
 | `--top-k <N>` | `SILICON_INFER_TOP_K` | `top_k` | `40` | Top-k cutoff (`0` disables) |
 | `--top-p <f>` | `SILICON_INFER_TOP_P` | `top_p` | `0.95` | Top-p nucleus cutoff |
@@ -184,7 +201,8 @@ All options can be set via CLI flags, `SILICON_INFER_*` environment variables (l
 | `--rep-penalty <f>` | `SILICON_INFER_REP_PENALTY` | `rep_penalty` | `1.0` | Repetition penalty |
 | `--seed <u64>` | `SILICON_INFER_SEED` | `seed` | `42` | PRNG seed |
 | `--emu` | `SILICON_INFER_Q8_EMU` | `emu` | `false` | GGML `Q8_K`/`Q8_0`/`BF16` CPU emulation |
-| `--hide-thinking` | `SILICON_INFER_HIDE_THINKING` | `hide_thinking` | `false` | Hide thinking blocks in chat/REPL |
+| `--hide-thinking` | `SILICON_INFER_HIDE_THINKING` | `hide_thinking` | `false` | Hide thinking blocks in chat/REPL. GGUF models still generate them |
+| `--no-think` | — | — | off | Turn thinking off, if the chat template supports it (e.g. Qwen). Much faster for short answers |
 | `--raw-tags` | `SILICON_INFER_RAW_TAGS` | `raw_tags` | `false` | Print raw special chat tags |
 | `-r, --ref-dir <dir>` | `SILICON_INFER_REF_DIR` | `ref_dir` | `golden/ref` | Reference dump dir (`compare`/tests) |
 

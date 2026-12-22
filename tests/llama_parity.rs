@@ -317,6 +317,43 @@ fn synth_quant_matrix(ty: GgmlType, n_in: usize, n_out: usize, rng: &mut Rng) ->
                     *byte = rng.next_u8();
                 }
             }
+            GgmlType::BF16 => {
+                let h = (rng.next_f32(-0.08, 0.08).to_bits() >> 16) as u16;
+                b.copy_from_slice(&h.to_le_bytes());
+            }
+            GgmlType::NVFP4 => {
+                // scales[4] (UE4M3, kept below the NaN encoding), then 32 code bytes.
+                for byte in b.iter_mut() {
+                    *byte = rng.next_u8();
+                }
+                for byte in &mut b[0..4] {
+                    *byte &= 0x3f;
+                }
+            }
+            GgmlType::Q2_0
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::IQ4XS
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::IQ1S => {
+                // Random payload; only the f16 super-block scale(s) need to be finite.
+                for byte in b.iter_mut() {
+                    *byte = rng.next_u8();
+                }
+                let d = f32_to_f16(rng.next_f32(0.001, 0.005)).to_le_bytes();
+                match ty {
+                    GgmlType::Q6K => b[208..210].copy_from_slice(&d),
+                    GgmlType::Q5K => {
+                        b[0..2].copy_from_slice(&d);
+                        let dm = f32_to_f16(rng.next_f32(0.001, 0.004));
+                        b[2..4].copy_from_slice(&dm.to_le_bytes());
+                    }
+                    _ => b[0..2].copy_from_slice(&d),
+                }
+            }
             other => panic!("synth_quant_matrix not implemented for {other:?}"),
         }
     }
@@ -1094,4 +1131,134 @@ fn test_mistral3_noncausal_yarn_cpu_metal_parity() {
     }
 
     let _ = std::fs::remove_file(&path);
+}
+
+/// Every `gemm_*` kernel against the CPU dot product, at sizes that are not multiples of the
+/// 64-row x 32-token threadgroup tile.
+#[cfg(target_os = "macos")]
+#[test]
+fn test_gemm_all_24_formats_match_cpu_at_odd_sizes() {
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+
+    use objc2_metal::{
+        MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    };
+    use silicon_infer::metal::buffers::{alloc_shared, IqGrids};
+    use silicon_infer::metal::device::{gemm_grid, MetalDevice, GEMM_TG_THREADS};
+
+    #[repr(C)]
+    struct GemmParams {
+        n_in: u32,
+        n_out: u32,
+        row_bytes: u32,
+        t_len: u32,
+    }
+
+    const TYPES: [GgmlType; 24] = {
+        use GgmlType::*;
+        [
+            F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_0, NVFP4, Q2K, Q3K, Q4K, Q5K, Q6K,
+            IQ4NL, IQ4XS, IQ3XXS, IQ3S, IQ2XXS, IQ2XS, IQ2S, IQ1S, IQ1M,
+        ]
+    };
+    const T_LENS: [usize; 5] = [2, 17, 32, 33, 64];
+    const N_OUTS: [usize; 5] = [1, 24, 64, 65, 130];
+    const SENTINEL: f32 = 12345.0;
+
+    let dev = MetalDevice::new().expect("metal device");
+    let grids = IqGrids::to_metal_buffer(&dev.device).expect("grids");
+    let mut rng = Rng(0x6E33_0001);
+
+    for ty in TYPES {
+        let (bs, _) = quant::block_layout(ty).expect("supported type");
+        // Smallest multiple of the block size and of 32 that spans several K steps.
+        let n_in = match bs {
+            256 => 512,
+            64 => 192,
+            _ => 96,
+        };
+        let row_bytes = quant::row_byte_len(ty, n_in);
+        let mut worst = 0.0f32;
+        for n_out in N_OUTS {
+            let weights = synth_quant_matrix(ty, n_in, n_out, &mut rng);
+            let w = alloc_shared(&dev.device, weights.len()).unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    weights.as_ptr(),
+                    w.contents().as_ptr() as *mut u8,
+                    weights.len(),
+                );
+            }
+            // Dequantized weights, for the error scale sum |w_i x_i|.
+            let mut dense = vec![0.0f32; n_in * n_out];
+            for (row, out) in dense.chunks_mut(n_in).enumerate() {
+                quant::read_row_f32(ty, &weights, n_in, row, out);
+            }
+            for t_len in T_LENS {
+                let xs: Vec<f32> = (0..t_len * n_in).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+                let x = alloc_shared(&dev.device, xs.len() * 4).unwrap();
+                let y_len = t_len * n_out + 256;
+                let y = alloc_shared(&dev.device, y_len * 4).unwrap();
+                let ys = unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        xs.as_ptr(),
+                        x.contents().as_ptr() as *mut f32,
+                        xs.len(),
+                    );
+                    std::slice::from_raw_parts_mut(y.contents().as_ptr() as *mut f32, y_len)
+                };
+                ys.fill(SENTINEL);
+
+                let p = GemmParams {
+                    n_in: n_in as u32,
+                    n_out: n_out as u32,
+                    row_bytes: row_bytes as u32,
+                    t_len: t_len as u32,
+                };
+                let cmd = dev.queue.commandBuffer().unwrap();
+                let enc = cmd.computeCommandEncoder().unwrap();
+                enc.setComputePipelineState(dev.gemm_pipeline(ty));
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&*w), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&*x), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(&*y), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(&*grids), 0, 3);
+                    let ptr = NonNull::new_unchecked((&p as *const GemmParams) as *mut c_void);
+                    enc.setBytes_length_atIndex(ptr, std::mem::size_of::<GemmParams>(), 4);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    gemm_grid(n_out, t_len),
+                    objc2_metal::MTLSize { width: GEMM_TG_THREADS, height: 1, depth: 1 },
+                );
+                enc.endEncoding();
+                cmd.commit();
+                cmd.waitUntilCompleted();
+
+                for t in 0..t_len {
+                    let xr = &xs[t * n_in..(t + 1) * n_in];
+                    for r in 0..n_out {
+                        let want = quant::dot_row(ty, &weights[r * row_bytes..(r + 1) * row_bytes], xr);
+                        let scale: f32 = dense[r * n_in..(r + 1) * n_in]
+                            .iter()
+                            .zip(xr)
+                            .map(|(a, b)| (a * b).abs())
+                            .sum();
+                        let got = ys[t * n_out + r];
+                        let rel = (got - want).abs() / scale.max(1e-6);
+                        worst = worst.max(rel);
+                        assert!(
+                            rel < 2e-3,
+                            "{ty:?} n_out={n_out} t_len={t_len} t={t} r={r}: got {got}, want {want}, rel {rel}"
+                        );
+                    }
+                }
+                assert!(
+                    ys[t_len * n_out..].iter().all(|&v| v == SENTINEL),
+                    "{ty:?} n_out={n_out} t_len={t_len}: wrote past the output"
+                );
+            }
+        }
+        println!("gemm {ty:?}: worst |err| / sum|w x| = {worst:.2e}");
+    }
 }

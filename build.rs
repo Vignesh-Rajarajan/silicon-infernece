@@ -19,9 +19,12 @@ const KERNEL_FILES: &[&str] = &[
 ];
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(silicon_coreai)");
     for f in KERNEL_FILES {
         println!("cargo:rerun-if-changed={f}");
     }
+    println!("cargo:rerun-if-changed=swift/CoreAIBridge.swift");
+    println!("cargo:rerun-if-changed=swift/ImageLoad.swift");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -61,6 +64,7 @@ fn main() {
 
     if !metal_ok {
         println!("cargo:warning=xcrun metal unavailable; Metal backend will compile shaders at runtime via newLibraryWithSource");
+        compile_coreai_bridge(&out_dir);
         return;
     }
 
@@ -84,5 +88,50 @@ fn main() {
         );
     } else {
         println!("cargo:warning=xcrun metallib failed; falling back to runtime newLibraryWithSource");
+    }
+
+    compile_coreai_bridge(&out_dir);
+}
+
+fn compile_coreai_bridge(out_dir: &Path) {
+    let src = Path::new("swift/CoreAIBridge.swift");
+    if !src.exists() {
+        return;
+    }
+    let dylib = out_dir.join("libsilicon_coreai.dylib");
+    let status = Command::new("swiftc")
+        .args([
+            "-O",
+            "-parse-as-library",
+            "-emit-library",
+            "-module-name",
+            "SiliconCoreAI",
+            "-framework",
+            "CoreAI",
+            src.to_str().unwrap(),
+            "swift/ImageLoad.swift",
+            "-framework",
+            "ImageIO",
+            "-framework",
+            "CoreGraphics",
+            "-o",
+            dylib.to_str().unwrap(),
+        ])
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            println!("cargo:rustc-cfg=silicon_coreai");
+            println!("cargo:rustc-link-search=native={}", out_dir.display());
+            println!("cargo:rustc-link-lib=dylib=silicon_coreai");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out_dir.display());
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+            if let Some(profile_dir) = out_dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
+            {
+                let _ = fs::copy(&dylib, profile_dir.join("libsilicon_coreai.dylib"));
+            }
+        }
+        _ => {
+            println!("cargo:warning=swiftc CoreAI bridge unavailable; .litertlm ANE decode will be disabled");
+        }
     }
 }

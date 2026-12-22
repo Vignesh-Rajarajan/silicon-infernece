@@ -9,6 +9,7 @@ pub mod config;
 pub mod decision;
 pub mod engine;
 pub mod gguf;
+pub mod litertlm;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod mmap;

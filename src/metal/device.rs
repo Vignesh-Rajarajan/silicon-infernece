@@ -8,6 +8,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::{
     MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
+    MTLSize,
 };
 
 use crate::gguf::GgmlType;
@@ -409,6 +410,22 @@ pub fn moe_down_kernel_name(ty: GgmlType) -> &'static str {
         GgmlType::IQ2S => "moe_down_iq2_s",
         GgmlType::IQ1S => "moe_down_iq1_s",
         other => panic!("Unsupported Metal MoE down GgmlType: {other:?}"),
+    }
+}
+
+/// Output rows (`n_out`) and tokens covered by one `gemm_*` threadgroup. Must match
+/// `DEFINE_GEMM_SM_KERNEL` in `kernels/prefill.metal`.
+pub const GEMM_TILE_ROWS: usize = 64;
+pub const GEMM_TILE_TOKENS: usize = 32;
+/// Threads per `gemm_*` threadgroup (4 simdgroups).
+pub const GEMM_TG_THREADS: usize = 128;
+
+/// Threadgroup grid for one `gemm_*` dispatch of `[t_len, n_in] x [n_in, n_out]`.
+pub fn gemm_grid(n_out: usize, t_len: usize) -> MTLSize {
+    MTLSize {
+        width: n_out.div_ceil(GEMM_TILE_ROWS),
+        height: t_len.div_ceil(GEMM_TILE_TOKENS),
+        depth: 1,
     }
 }
 

@@ -130,7 +130,7 @@ fn test_greedy_32_chat_prompts_parity() {
 
     for (user_msg, ref_file) in cases {
         let rendered = tmpl
-            .render(&[ChatMessage::user(user_msg)], Some(0.0))
+            .render(&[ChatMessage::user(user_msg)], Some(&silicon_infer::chat::ReasoningEffort::Value(0.0)))
             .expect("render chat prompt");
         let expected = read_greedy_ids(&ref_file);
         let got = run_greedy_tokens(&model, &tok, &rendered, expected.len());

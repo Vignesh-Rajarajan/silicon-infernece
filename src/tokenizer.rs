@@ -24,6 +24,8 @@ pub struct Tokenizer {
     pub add_bos_token: bool,
     pub eos_token_id: u32,
     pub eot_token_id: u32,
+    /// SentencePiece `add_dummy_prefix`: mark the start of input with a leading U+2581.
+    pub add_dummy_prefix: bool,
     /// Special/control tokens sorted by descending length for greedy longest-match splitting.
     special_tokens: Vec<(String, u32)>,
     byte_to_char: [char; 256],
@@ -159,6 +161,58 @@ impl Tokenizer {
             add_bos_token,
             eos_token_id,
             eot_token_id,
+            add_dummy_prefix: true,
+            special_tokens,
+            byte_to_char,
+            char_to_byte,
+        })
+    }
+
+    /// Builds a SentencePiece tokenizer from a LiteRT-LM / Gemma vocabulary dump.
+    pub fn from_sentencepiece(
+        pieces: &[crate::litertlm::proto::SpPiece],
+        bos_token_id: u32,
+        eos_token_id: u32,
+    ) -> io::Result<Self> {
+        if pieces.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty SentencePiece vocabulary",
+            ));
+        }
+        let mut id_to_token = Vec::with_capacity(pieces.len());
+        let mut scores = Vec::with_capacity(pieces.len());
+        let mut token_to_id = HashMap::with_capacity(pieces.len());
+        let mut special_tokens = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            id_to_token.push(p.piece.clone());
+            scores.push(p.score);
+            token_to_id.insert(p.piece.clone(), i as u32);
+            let is_ctrl = p.typ == 3 || p.typ == 4;
+            let is_angle = (p.piece.starts_with("<|") && p.piece.ends_with("|>") && p.piece.len() >= 5)
+                || matches!(
+                    p.piece.as_str(),
+                    "<bos>" | "<eos>" | "<pad>" | "<|turn>" | "<turn|>" | "<|channel>" | "<channel|>"
+                        | "<|image>" | "<image|>" | "<|audio>" | "<audio|>" | "<|think|>"
+                );
+            if (is_ctrl || is_angle) && !(p.piece.len() == 6 && p.piece.starts_with("<0x") && p.piece.ends_with('>'))
+            {
+                special_tokens.push((p.piece.clone(), i as u32));
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
+        Ok(Self {
+            kind: TokenizerKind::SentencePiece,
+            id_to_token,
+            token_to_id,
+            scores,
+            merge_ranks: HashMap::new(),
+            bos_token_id: Some(bos_token_id),
+            add_bos_token: true,
+            eos_token_id,
+            eot_token_id: eos_token_id,
+            add_dummy_prefix: true,
             special_tokens,
             byte_to_char,
             char_to_byte,
@@ -313,7 +367,7 @@ impl Tokenizer {
             return Vec::new();
         }
         let mut normalized = String::with_capacity(text.len() + 3);
-        if add_space_prefix && !text.starts_with(' ') {
+        if add_space_prefix && self.add_dummy_prefix && !text.starts_with(' ') {
             normalized.push('\u{2581}');
         }
         for ch in text.chars() {
@@ -442,4 +496,24 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
         char_to_byte.insert(ch, b);
     }
     (byte_to_char, char_to_byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::litertlm::proto::SpPiece;
+
+    #[test]
+    fn dummy_prefix_follows_the_flag() {
+        let pieces: Vec<SpPiece> = ["<unk>", "\u{2581}", "a", "\u{2581}a"]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| SpPiece { piece: p.to_string(), score: i as f32, typ: 1 })
+            .collect();
+        let mut tok = Tokenizer::from_sentencepiece(&pieces, 0, 0).unwrap();
+        assert_eq!(tok.encode("a"), vec![3]);
+        tok.add_dummy_prefix = false;
+        assert_eq!(tok.encode("a"), vec![2]);
+        assert_eq!(tok.encode(" a"), vec![3]);
+    }
 }

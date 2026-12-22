@@ -387,11 +387,9 @@ kernel void loop_ctrl_apply_batch_f16(
 }
 
 // ============================================================================
-// Hardware simdgroup_half8x8 16x64 Quantized GEMM (15 GGML formats)
-//   - Grid: (ceil(n_out / 16), ceil(t_len / 64), 1), TG: (128, 1, 1) = 4 SIMDs
-//   - BK = 32: all 128 threads cooperatively load sh_X[64][32] & dequant sh_W[16][32]
-//   - Each SIMD computes 32 tokens x 8 rows via Apple M2 AMX/simdgroup_matrix
-//   - Streams weights 1x per 64-token chunk, shares sh_X across 16 rows, zero simd_sums!
+// Hardware `simdgroup_matrix` 64x32 quantized GEMM (24 GGML formats)
+//   - Token-major X[T, n_in] and Y[T, n_out]; weights are row-major [n_out, n_in]
+//   - Weights are dequantized once per 32 tokens; zero `simd_sum`s
 // ============================================================================
 
 inline half4 dequant4_f32(device const uchar* row, uint k0, uint t8) {
@@ -665,77 +663,6 @@ struct GemmParams {
     uint t_len;
 };
 
-#define DEFINE_GEMM_SM_KERNEL(NAME, DEQUANT4_CALL) \
-kernel void NAME( \
-    device const uchar*   w     [[buffer(0)]], \
-    device const float*   x     [[buffer(1)]], \
-    device float*         y     [[buffer(2)]], \
-    device const IqGrids& grids [[buffer(3)]], \
-    constant GemmParams&  p     [[buffer(4)]], \
-    uint2 tg_id                 [[threadgroup_position_in_grid]], \
-    uint tid                    [[thread_index_in_threadgroup]], \
-    uint simd_id                [[simdgroup_index_in_threadgroup]] \
-) { \
-    threadgroup half  sh_W[16][40]; \
-    threadgroup half  sh_X[64][40]; \
-    threadgroup float sh_C[64][16]; \
-    uint row_base = tg_id.x * 16u; \
-    uint t_base_tg = tg_id.y * 64u; \
-    uint simd_r = simd_id & 1u; \
-    uint simd_t = simd_id >> 1; \
-    bool simd_active = (t_base_tg + simd_t * 32u) < p.t_len; \
-    simdgroup_float8x8 acc[4]; \
-    for (uint tn = 0u; tn < 4u; ++tn) { \
-        acc[tn] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
-    } \
-    uint wr = tid >> 3; \
-    uint wt = tid & 7u; \
-    uint xk4 = wt << 2; \
-    uint g_row = row_base + wr; \
-    bool valid_row = g_row < p.n_out; \
-    device const uchar* w_row = valid_row ? (w + uint64_t(g_row) * uint64_t(p.row_bytes)) : w; \
-    for (uint k0 = 0u; k0 < p.n_in; k0 += 32u) { \
-        for (uint r = 0u; r < 64u; r += 16u) { \
-            uint tt = r + wr; \
-            uint gt = t_base_tg + tt; \
-            half4 xv = (gt < p.t_len) \
-                ? half4(*(device const float4*)(x + gt * p.n_in + k0 + xk4)) \
-                : half4(0.0h); \
-            *(threadgroup half4*)(&sh_X[tt][xk4]) = xv; \
-        } \
-        half4 wv = valid_row ? DEQUANT4_CALL : half4(0.0h); \
-        *(threadgroup half4*)(&sh_W[wr][xk4]) = wv; \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        if (simd_active) { \
-            for (uint kk = 0u; kk < 32u; kk += 8u) { \
-                simdgroup_half8x8 matW; \
-                simdgroup_load(matW, &sh_W[simd_r * 8u][kk], 40u, ulong2(0, 0), true); \
-                for (uint tn = 0u; tn < 4u; ++tn) { \
-                    simdgroup_half8x8 matX; \
-                    simdgroup_load(matX, &sh_X[simd_t * 32u + tn * 8u][kk], 40u); \
-                    simdgroup_multiply_accumulate(acc[tn], matX, matW, acc[tn]); \
-                } \
-            } \
-        } \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-    } \
-    if (simd_active) { \
-        for (uint tn = 0u; tn < 4u; ++tn) { \
-            simdgroup_store(acc[tn], &sh_C[simd_t * 32u + tn * 8u][simd_r * 8u], 16u); \
-        } \
-    } \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
-    for (uint idx = tid; idx < 1024u; idx += 128u) { \
-        uint lt = idx >> 4; \
-        uint lr = idx & 15u; \
-        uint gt = t_base_tg + lt; \
-        uint gr = row_base + lr; \
-        if (gt < p.t_len && gr < p.n_out) { \
-            y[gt * p.n_out + gr] = sh_C[lt][lr]; \
-        } \
-    } \
-}
-
 inline half4 dequant4_q4_0(device const uchar* row, uint k0, uint t8) {
     device const uchar* blk = row + (k0 >> 5) * 18u;
     float d = load_f16_aligned(blk);
@@ -866,30 +793,241 @@ inline half4 dequant4_q3_k(device const uchar* row, uint k0, uint t8) {
     return half4(float4(qv) * dl);
 }
 
-DEFINE_GEMM_SM_KERNEL(gemm_f32,     dequant4_f32(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_f16,     dequant4_f16(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_bf16,    dequant4_bf16(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q4_0,    dequant4_q4_0(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q4_1,    dequant4_q4_1(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q5_0,    dequant4_q5_0(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q5_1,    dequant4_q5_1(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q8_0,    dequant4_q8_0(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q2_0,    dequant4_q2_0(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_nvfp4,   dequant4_nvfp4(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_q2_k,    dequant4_q2_k(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q3_k,    dequant4_q3_k(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q4_k,    dequant4_q4_k(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q5_k,    dequant4_q5_k(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_q6_k,    dequant4_q6_k(w_row, k0, wt))
-DEFINE_GEMM_SM_KERNEL(gemm_iq4_nl,  dequant4_iq4_nl(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_iq4_xs,  dequant4_iq4_xs(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_iq3_xxs, dequant4_iq3_xxs(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_iq2_xxs, dequant4_iq2_xxs(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_iq2_xs,  dequant4_iq2_xs(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_iq2_s,   dequant4_iq2_s(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_iq1_s,   dequant4_iq1_s(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_iq1_m,   dequant4_iq1_m(w_row, k0, wt, grids))
-DEFINE_GEMM_SM_KERNEL(gemm_iq3_s,   dequant4_iq3_s(w_row, k0, wt, grids))
+// ----------------------------------------------------------------------------
+// `dequant16_*`: the 16 weights `k0 .. k0 + 15` of one row (`k0` a multiple of 16),
+// column `i` holding weights `4i .. 4i + 3`. Formats without a dedicated unpacker
+// build it from four `dequant4_*` calls.
+// ----------------------------------------------------------------------------
+#define GEMM_COMMA_GRIDS , grids
+#define GEMM_NO_GRIDS
+#define GEMM_DEQUANT16_FROM4(FMT, GRIDS_ARG) \
+inline half4x4 dequant16_##FMT(device const uchar* row, uint k0, device const IqGrids& grids) { \
+    uint k32 = k0 & ~31u; \
+    uint t = (k0 >> 2) & 4u; \
+    return half4x4( \
+        dequant4_##FMT(row, k32, t GRIDS_ARG), \
+        dequant4_##FMT(row, k32, t + 1u GRIDS_ARG), \
+        dequant4_##FMT(row, k32, t + 2u GRIDS_ARG), \
+        dequant4_##FMT(row, k32, t + 3u GRIDS_ARG)); \
+}
+
+GEMM_DEQUANT16_FROM4(f32, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(f16, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(bf16, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(q4_0, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(q4_1, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(q5_0, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(q5_1, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(q8_0, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(q2_0, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(nvfp4, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(q3_k, GEMM_NO_GRIDS)
+GEMM_DEQUANT16_FROM4(iq4_nl, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(iq4_xs, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(iq3_xxs, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(iq2_xxs, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(iq2_xs, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(iq2_s, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(iq1_s, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(iq1_m, GEMM_COMMA_GRIDS)
+GEMM_DEQUANT16_FROM4(iq3_s, GEMM_COMMA_GRIDS)
+
+// 16 bytes from a 2-byte aligned address.
+inline uint4 gemm_load16(device const uchar* p) {
+    ushort4 a = *(device const packed_ushort4*)p;
+    ushort4 b = *(device const packed_ushort4*)(p + 8);
+    return uint4(as_type<uint2>(a), as_type<uint2>(b));
+}
+
+inline half4x4 gemm_bytes_affine(uint4 v, float ds, float dm) {
+    return half4x4(
+        half4(fma(float4(as_type<uchar4>(v.x)), ds, -dm)),
+        half4(fma(float4(as_type<uchar4>(v.y)), ds, -dm)),
+        half4(fma(float4(as_type<uchar4>(v.z)), ds, -dm)),
+        half4(fma(float4(as_type<uchar4>(v.w)), ds, -dm)));
+}
+
+inline half4x4 dequant16_q2_k(device const uchar* row, uint k0, device const IqGrids&) {
+    device const uchar* blk = row + (k0 >> 8) * 84u;
+    uint sub32 = (k0 & 255u) >> 5;
+    uint h = (k0 >> 4) & 1u;
+    uchar sc = blk[sub32 * 2u + h];
+    float dl = load_f16_aligned(blk + 80u) * float(sc & 0x0fu);
+    float ml = load_f16_aligned(blk + 82u) * float(sc >> 4);
+    uint4 q = gemm_load16(blk + 16u + (sub32 >> 2) * 32u + h * 16u);
+    uint4 v = (q >> ((sub32 & 3u) * 2u)) & 0x03030303u;
+    return gemm_bytes_affine(v, dl, ml);
+}
+
+inline half4x4 dequant16_q4_k(device const uchar* row, uint k0, device const IqGrids&) {
+    device const uchar* blk = row + (k0 >> 8) * 144u;
+    uint sub32 = (k0 & 255u) >> 5;
+    uint sc, m;
+    get_scale_min_k4(sub32, blk + 4u, sc, m);
+    float ds = load_f16_aligned(blk) * float(sc);
+    float dm = load_f16_aligned(blk + 2u) * float(m);
+    uint4 q = gemm_load16(blk + 16u + (sub32 >> 1) * 32u + (k0 & 16u));
+    uint4 v = (q >> ((sub32 & 1u) * 4u)) & 0x0f0f0f0fu;
+    return gemm_bytes_affine(v, ds, dm);
+}
+
+inline half4x4 dequant16_q5_k(device const uchar* row, uint k0, device const IqGrids&) {
+    device const uchar* blk = row + (k0 >> 8) * 176u;
+    uint sub32 = (k0 & 255u) >> 5;
+    uint sc, m;
+    get_scale_min_k4(sub32, blk + 4u, sc, m);
+    float ds = load_f16_aligned(blk) * float(sc);
+    float dm = load_f16_aligned(blk + 2u) * float(m);
+    uint4 q = gemm_load16(blk + 48u + (sub32 >> 1) * 32u + (k0 & 16u));
+    uint4 hb = gemm_load16(blk + 16u + (k0 & 16u));
+    uint4 v = ((q >> ((sub32 & 1u) * 4u)) & 0x0f0f0f0fu) | (((hb >> sub32) & 0x01010101u) << 4u);
+    return gemm_bytes_affine(v, ds, dm);
+}
+
+inline half4x4 dequant16_q6_k(device const uchar* row, uint k0, device const IqGrids&) {
+    device const uchar* blk = row + (k0 >> 8) * 210u;
+    uint half_idx = (k0 >> 7) & 1u;
+    uint quad = (k0 >> 5) & 3u;
+    uint h = (k0 >> 4) & 1u;
+    uint4 ql = gemm_load16(blk + half_idx * 64u + (quad & 1u) * 32u + h * 16u);
+    uint4 qh = gemm_load16(blk + 128u + half_idx * 32u + h * 16u);
+    float sc = float(int8_t(blk[192u + half_idx * 8u + h + quad * 2u]));
+    float ds = load_f16_aligned(blk + 208u) * sc;
+    uint4 v = ((ql >> ((quad >> 1) * 4u)) & 0x0f0f0f0fu) | (((qh >> (quad * 2u)) & 0x03030303u) << 4u);
+    return gemm_bytes_affine(v, ds, ds * 32.0f);
+}
+
+// ----------------------------------------------------------------------------
+// One threadgroup = 4 simdgroups = a 64 (output rows) x 32 (tokens) tile of Y.
+// Each simdgroup owns 32 rows x 16 tokens in 8 `simdgroup_float8x8` accumulators.
+// Each K step covers 32 inputs; both operands are staged as contiguous 8x8 tiles:
+//   sh_W[k8][row8] = [k][row], 8 rows/tile group of 64 rows
+//   sh_X[tok8][k8] = [token][k]
+// Keep the accumulator indices compile-time constant: a runtime-indexed
+// `acc[]` spills to thread memory (LEARNINGS 8.3).
+// Grid: (ceil(n_out / 64), ceil(t_len / 32), 1), TG: (128, 1, 1).
+// Tile constants mirror `GEMM_TILE_*` in `src/metal/device.rs`.
+// ----------------------------------------------------------------------------
+#define DEFINE_GEMM_SM_KERNEL(NAME, DEQUANT16) \
+kernel void NAME( \
+    device const uchar*   w     [[buffer(0)]], \
+    device const float*   x     [[buffer(1)]], \
+    device float*         y     [[buffer(2)]], \
+    device const IqGrids& grids [[buffer(3)]], \
+    constant GemmParams&  p     [[buffer(4)]], \
+    uint2 tg_id                 [[threadgroup_position_in_grid]], \
+    uint tid                    [[thread_index_in_threadgroup]], \
+    uint simd_id                [[simdgroup_index_in_threadgroup]] \
+) { \
+    threadgroup float shmem[2048]; \
+    threadgroup half* sh_W = (threadgroup half*)shmem; \
+    threadgroup half* sh_X = sh_W + 2048; \
+    uint r_base = tg_id.x * 64u; \
+    uint t_base = tg_id.y * 32u; \
+    /* Staging roles. Rows/tokens past the end repeat the last one; never stored. */ \
+    uint wr = tid >> 1; \
+    uint wh = tid & 1u; \
+    uint g_row = min(r_base + wr, p.n_out - 1u); \
+    device const uchar* w_row = w + uint64_t(g_row) * uint64_t(p.row_bytes); \
+    threadgroup half* w_dst = sh_W + (wh * 16u + (wr >> 3)) * 64u + (wr & 7u); \
+    uint xt = tid >> 2; \
+    uint xq = tid & 3u; \
+    device const float* x_row = x + min(t_base + xt, p.t_len - 1u) * p.n_in + xq * 8u; \
+    threadgroup half* x_dst = sh_X + ((xt >> 3) * 4u + xq) * 64u + (xt & 7u) * 8u; \
+    /* Compute roles. */ \
+    uint sw = simd_id & 1u; \
+    uint st = simd_id >> 1; \
+    bool active = t_base + st * 16u < p.t_len; \
+    simdgroup_float8x8 acc[8]; \
+    for (uint i = 0u; i < 8u; ++i) { \
+        acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    } \
+    for (uint k0 = 0u; k0 < p.n_in; k0 += 32u) { \
+        half4x4 wv = DEQUANT16(w_row, k0 + wh * 16u, grids); \
+        float4 xa = *(device const float4*)(x_row + k0); \
+        float4 xb = *(device const float4*)(x_row + k0 + 4u); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint i = 0u; i < 4u; ++i) { \
+            threadgroup half* d = w_dst + (i >> 1) * 512u + (i & 1u) * 32u; \
+            for (uint j = 0u; j < 4u; ++j) { \
+                d[j * 8u] = wv[i][j]; \
+            } \
+        } \
+        *(threadgroup half4*)x_dst = half4(xa); \
+        *(threadgroup half4*)(x_dst + 4) = half4(xb); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (active) { \
+            threadgroup const half* lw = sh_W + sw * 256u; \
+            threadgroup const half* lx = sh_X + st * 512u; \
+            for (uint ks = 0u; ks < 4u; ++ks) { \
+                simdgroup_half8x8 mw[4]; \
+                simdgroup_half8x8 mx[2]; \
+                simdgroup_barrier(mem_flags::mem_none); \
+                for (uint i = 0u; i < 4u; ++i) { \
+                    simdgroup_load(mw[i], lw + i * 64u, 8u); \
+                } \
+                simdgroup_barrier(mem_flags::mem_none); \
+                for (uint j = 0u; j < 2u; ++j) { \
+                    simdgroup_load(mx[j], lx + j * 256u, 8u); \
+                } \
+                simdgroup_barrier(mem_flags::mem_none); \
+                for (uint i = 0u; i < 8u; ++i) { \
+                    simdgroup_multiply_accumulate(acc[i], mx[i >> 2], mw[i & 3u], acc[i]); \
+                } \
+                lw += 512; \
+                lx += 64; \
+            } \
+        } \
+    } \
+    if (r_base + 64u <= p.n_out && t_base + 32u <= p.t_len) { \
+        device float* c = y + (t_base + st * 16u) * p.n_out + r_base + sw * 32u; \
+        for (uint i = 0u; i < 8u; ++i) { \
+            simdgroup_store(acc[i], c + (i >> 2) * 8u * p.n_out + (i & 3u) * 8u, p.n_out); \
+        } \
+    } else { \
+        /* Edge tile: stage all 32 x 64 outputs, then copy only the in-range ones. */ \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (active) { \
+            threadgroup float* c = shmem + st * 1024u + sw * 32u; \
+            for (uint i = 0u; i < 8u; ++i) { \
+                simdgroup_store(acc[i], c + (i >> 2) * 512u + (i & 3u) * 8u, 64u); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint idx = tid; idx < 2048u; idx += 128u) { \
+            uint t = t_base + (idx >> 6); \
+            uint r = r_base + (idx & 63u); \
+            if (t < p.t_len && r < p.n_out) { \
+                y[t * p.n_out + r] = shmem[idx]; \
+            } \
+        } \
+    } \
+}
+
+DEFINE_GEMM_SM_KERNEL(gemm_f32,      dequant16_f32)
+DEFINE_GEMM_SM_KERNEL(gemm_f16,      dequant16_f16)
+DEFINE_GEMM_SM_KERNEL(gemm_bf16,     dequant16_bf16)
+DEFINE_GEMM_SM_KERNEL(gemm_q4_0,     dequant16_q4_0)
+DEFINE_GEMM_SM_KERNEL(gemm_q4_1,     dequant16_q4_1)
+DEFINE_GEMM_SM_KERNEL(gemm_q5_0,     dequant16_q5_0)
+DEFINE_GEMM_SM_KERNEL(gemm_q5_1,     dequant16_q5_1)
+DEFINE_GEMM_SM_KERNEL(gemm_q8_0,     dequant16_q8_0)
+DEFINE_GEMM_SM_KERNEL(gemm_q2_0,     dequant16_q2_0)
+DEFINE_GEMM_SM_KERNEL(gemm_nvfp4,    dequant16_nvfp4)
+DEFINE_GEMM_SM_KERNEL(gemm_q2_k,     dequant16_q2_k)
+DEFINE_GEMM_SM_KERNEL(gemm_q3_k,     dequant16_q3_k)
+DEFINE_GEMM_SM_KERNEL(gemm_q4_k,     dequant16_q4_k)
+DEFINE_GEMM_SM_KERNEL(gemm_q5_k,     dequant16_q5_k)
+DEFINE_GEMM_SM_KERNEL(gemm_q6_k,     dequant16_q6_k)
+DEFINE_GEMM_SM_KERNEL(gemm_iq4_nl,   dequant16_iq4_nl)
+DEFINE_GEMM_SM_KERNEL(gemm_iq4_xs,   dequant16_iq4_xs)
+DEFINE_GEMM_SM_KERNEL(gemm_iq3_xxs,  dequant16_iq3_xxs)
+DEFINE_GEMM_SM_KERNEL(gemm_iq2_xxs,  dequant16_iq2_xxs)
+DEFINE_GEMM_SM_KERNEL(gemm_iq2_xs,   dequant16_iq2_xs)
+DEFINE_GEMM_SM_KERNEL(gemm_iq2_s,    dequant16_iq2_s)
+DEFINE_GEMM_SM_KERNEL(gemm_iq1_s,    dequant16_iq1_s)
+DEFINE_GEMM_SM_KERNEL(gemm_iq1_m,    dequant16_iq1_m)
+DEFINE_GEMM_SM_KERNEL(gemm_iq3_s,    dequant16_iq3_s)
 
 
 
