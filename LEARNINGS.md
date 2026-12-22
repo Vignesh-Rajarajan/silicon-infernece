@@ -782,6 +782,52 @@ Replaces the 16 x 64 kernel of 8.2A. The tile design follows llama.cpp's `kernel
 
 ---
 
+## Stage 14: Making the Hidden State Machines Explicit
+
+The engine had many small state machines spread over booleans, `Option`s and matching `if`s. Each is now one enum or type with its own tests; [`docs/state-machines.md`](docs/state-machines.md) has the states and transitions.
+
+| Was | Now |
+|---|---|
+| Two copies of the thinking/answer tag logic (terminal and server), each with side flags | `ChannelParser` (`src/stream.rs`) |
+| Six hand-written decode loops that ended through `break`, `stopped` or a string | one `generate` returning a `FinishReason` (`src/generation.rs`) |
+| `cached_tokens` next to a Metal state, with the reuse test copied twice | `MetalSession` + `CachePlan` (`src/metal/session.rs`) |
+| `turn`, `pending_tail`, `chat_history`, `unforwarded_id` | `Conversation`: prepare a turn, then commit or drop it (`src/repl.rs`) |
+| `started`, `connected`, `client_disconnected` | `Reply` with a `Phase` (`src/server.rs`) |
+| Eight mode booleans tested in nested `if`s | `Mode` from one pure `resolve` (`src/mode.rs`) |
+| `image` + `image_soft_cursor`; `.aimodel` present or not | `PromptImage`; `AimodelCache` (`src/litertlm/gemma4.rs`) |
+
+### 14.1 Bugs the implicit states were hiding
+The first three were reproduced on the old build before the change:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `--ctx-size 16 -n 40` on Inkling printed `The capital of!!!!!!!!!!!!` and exited 0 | The one-shot loop never checked the context, so it wrote past the KV cache | `forward` must report `ContextFull` |
+| After a rejected long message, the next Inkling turn lacked the previous reply's end marker (5 tokens fed instead of 7) | The tail was taken before the context check | Nothing changes until `commit` |
+| One client that connected and sent nothing froze `--serve` (`/health` unanswered for 40 s) | Waiting for a request had no way out | 10 s socket timeouts |
+| A rejected message also threw away the reusable cache (from reading the code) | The cache was reset before the check | `plan` changes nothing; `apply` does |
+
+Flags that lose to another mode (`--bench` with `--serve`) used to vanish silently; now they produce a warning.
+
+### 14.2 Lessons
+- **Keep the old code as the test oracle.** The new parser is compared with both old copies over every sequence of up to 5 pieces, and mode resolution with the old `if` chain over all 256 flag sets.
+- **Not every flag is a state machine.** `hide_thinking` and `no_think` are independent settings, and the IOSurface lock is already scoped by `defer`. Those were left alone.
+- **Never run two large models at once here.** Two copies of Inkling each wired ~7 GB, swap reached 10.5 of 11.3 GB, and a 50 s check was still running after 5 minutes. It looked like a deadlock.
+- **Compare speed on a cool machine.** Back-to-back runs halved the decode speed of both builds on this fanless Mac. With other apps closed and runs interleaved old-new-new-old, the refactor cost nothing and every output was identical (averages of two runs):
+
+| | Before | After |
+|---|---|---|
+| Gemma decode, step p50 | 21.31 ms | 21.32 ms |
+| Inkling decode, GPU p50 | 58.98 ms | 58.99 ms |
+| Qwen decode, GPU p50 | 225.3 ms | 225.5 ms |
+| Nemotron 155-token `--decide`, GPU | 1,714.6 ms | 1,721.9 ms |
+
+**Still open**
+- `--check` has no context-limit check.
+- The socket timeout is per read, so a client that trickles bytes can still hold the single-threaded server.
+- The non-macOS build was not compiled.
+
+---
+
 ## Quick Study Map (Topics Worth Reading Deeper)
 If you want to go deeper into any of the foundations we used above, these are the exact search terms / textbook topics:
 1. **Unified Memory & Zero-Copy I/O**: POSIX `mmap`, macOS 16 KB VM pages, Metal `MTLResourceStorageModeShared` & `newBufferWithBytesNoCopy`, cold page wiring vs warm GPU time.

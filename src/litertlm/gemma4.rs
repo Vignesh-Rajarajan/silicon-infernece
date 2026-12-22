@@ -2,10 +2,16 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::chat::{ChatMessage, ChatStreamFormatter, ChatTemplate, StopCriteria};
+use crate::generation::{
+    generate, DecodeParams, FinishReason, Forward, StopCheck, StopText,
+};
+use crate::repl::ReplInput;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 
@@ -13,7 +19,9 @@ use super::coreai::{CoreAiModel, DecodeInputs, DecodeOutputs, PrefillInputs, Pre
 use super::interp::{Data, Interpreter, Value};
 use super::proto::{parse_add_dummy_prefix, parse_llm_metadata, parse_sentencepiece, LlmMetadata};
 use super::tflite::TfLiteModel;
-use super::vision::{expand_image_placeholders, load_rgb, RgbImage, VisionEngine};
+use super::vision::{
+    expand_image_placeholders, load_rgb, RgbImage, VisionEngine, VisionOutputs,
+};
 use super::{extract_lcai, Blob, LiteRtLmFile, SectionType};
 
 const PREFILL: usize = 128;
@@ -32,7 +40,8 @@ const V0: usize = LOCAL_LAYERS * LOCAL_HD * LOCAL_WIN;
 const V1: usize = GLOBAL_LAYERS * GLOBAL_HD * GLOBAL_WIN;
 
 pub struct Gemma4Engine {
-    pub tokenizer: Tokenizer,
+    /// Shared so the decode loop can read it while the engine is mutably borrowed.
+    pub tokenizer: Arc<Tokenizer>,
     pub metadata: LlmMetadata,
     pub template: Option<ChatTemplate>,
     embedder: TfLiteModel,
@@ -44,8 +53,13 @@ pub struct Gemma4Engine {
     coreai: CoreAiModel,
     vision: Option<VisionEngine>,
     time_step: i32,
-    image: Option<super::vision::VisionOutputs>,
-    image_soft_cursor: usize,
+    image: Option<PromptImage>,
+}
+
+struct PromptImage {
+    outputs: VisionOutputs,
+    /// Next soft token to splice in; `reset` rewinds it for each generation.
+    next_soft: usize,
 }
 
 impl Gemma4Engine {
@@ -98,14 +112,19 @@ impl Gemma4Engine {
         let decode_sec = file
             .section_by_model_type("tf_lite_prefill_decode")
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing prefill_decode"))?;
-        let sha = decode_sec.items.get("sha256").cloned();
-        let aimodel = match sha.as_deref().map(aimodel_dir).filter(|d| aimodel_complete(d)) {
-            Some(dir) => dir,
-            None => {
+        // Without a digest there is nothing to trust an earlier extraction by.
+        let cache = match decode_sec.items.get("sha256") {
+            Some(sha) => AimodelCache::probe(aimodel_dir(sha)),
+            None => AimodelCache::Missing(aimodel_dir("gemma4")),
+        };
+        let aimodel = match cache {
+            AimodelCache::Ready(dir) => dir,
+            AimodelCache::Missing(dir) => {
                 let lcai = extract_lcai(decode_sec.bytes(file.bytes())?).map_err(|e| {
                     io::Error::new(e.kind(), format!("LCAI extract failed: {e}"))
                 })?;
-                materialize_aimodel(sha.as_deref().unwrap_or("gemma4"), &lcai.files)?
+                materialize_aimodel(&dir, &lcai.files)?;
+                dir
             }
         };
         eprintln!(
@@ -120,7 +139,7 @@ impl Gemma4Engine {
         });
 
         Ok(Self {
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             metadata,
             template,
             embedder,
@@ -133,7 +152,6 @@ impl Gemma4Engine {
             vision,
             time_step: 0,
             image: None,
-            image_soft_cursor: 0,
         })
     }
 
@@ -152,10 +170,12 @@ impl Gemma4Engine {
         let vision = self.vision.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "this bundle has no vision encoder")
         })?;
-        let out = vision.encode_rgb(img, 280)?;
-        let n = out.n_soft;
-        self.image = Some(out);
-        self.image_soft_cursor = 0;
+        let outputs = vision.encode_rgb(img, 280)?;
+        let n = outputs.n_soft;
+        self.image = Some(PromptImage {
+            outputs,
+            next_soft: 0,
+        });
         Ok(n)
     }
 
@@ -168,13 +188,15 @@ impl Gemma4Engine {
             cache.fill(0);
         }
         self.time_step = 0;
-        self.image_soft_cursor = 0;
+        if let Some(img) = &mut self.image {
+            img.next_soft = 0;
+        }
     }
 
     pub fn encode_prompt(&self, prompt: &str, chat: bool) -> Vec<u32> {
         let mut text = prompt.to_string();
         if let Some(img) = &self.image {
-            text = expand_image_placeholders(&text, img.n_soft);
+            text = expand_image_placeholders(&text, img.outputs.n_soft);
         }
         let mut ids = self.tokenizer.encode(&text);
         if !chat {
@@ -218,41 +240,47 @@ impl Gemma4Engine {
         let t_decode = Instant::now();
         let mut history = prompt_ids.to_vec();
         let mut steps = Vec::new();
-        let mut ttft_ms = 0.0;
-        let mut stopped = false;
-        for step in 0..max_tokens {
-            let next = sampler.sample(&logits, &history);
-            if step == 0 {
-                ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-            }
-            if stop.is_stop_token(next) {
-                stopped = true;
-                break;
-            }
-            history.push(next);
-            let generated = &history[prompt_ids.len()..];
-            if !on_token(next, &self.tokenizer.decode(&[next])) {
-                break;
-            }
-            if stop.matches_stop_string(&self.tokenizer.decode(generated)) {
-                stopped = true;
-                break;
-            }
-            if step + 1 == max_tokens || self.time_step as usize >= GLOBAL_WIN {
-                break;
-            }
-            steps.push(self.decode_token(next, &mut logits)?);
-        }
+        let tok = Arc::clone(&self.tokenizer);
+        let params = DecodeParams {
+            sampler,
+            stop,
+            max_tokens,
+            stop_check: StopCheck::AfterEmit,
+            stop_text: StopText::Redecode,
+        };
+        let run = generate(
+            params,
+            &mut logits,
+            &mut history,
+            |ids| tok.decode(ids),
+            |next, logits| {
+                if self.time_step as usize >= GLOBAL_WIN {
+                    return Ok::<_, io::Error>(Forward::ContextFull);
+                }
+                steps.push(self.decode_token(next, logits)?);
+                Ok(Forward::Done)
+            },
+            |id, piece| {
+                if on_token(id, piece) {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            },
+        )?;
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = run
+            .first_sample
+            .map_or(0.0, |t| t.duration_since(t_prefill).as_secs_f64() * 1000.0);
         Ok(GenStats {
             prompt_tokens: prompt_ids.len(),
-            generated_tokens: history.len() - prompt_ids.len(),
+            generated_tokens: run.ids.len(),
             decode_forward_steps: steps.len(),
             prefill_ms,
             ttft_ms,
             decode_ms,
             steps,
-            stopped,
+            finish: run.finish,
         })
     }
 
@@ -445,18 +473,18 @@ impl Gemma4Engine {
     }
 
     fn splice_vision(&mut self, tokens: &[i32], embeddings: &mut [f32], t: usize) {
-        let Some(img) = &self.image else { return };
+        let Some(img) = &mut self.image else { return };
         let image_id = self.tokenizer.token_id("<|image|>").unwrap_or(258880) as i32;
         let eoi_id = self.tokenizer.token_id("<image|>").unwrap_or(258882) as i32;
         let _ = t;
         for (i, &tok) in tokens.iter().enumerate() {
-            if tok == image_id && self.image_soft_cursor < img.n_soft {
-                let soft_i = self.image_soft_cursor;
-                let src = &img.embeddings[soft_i * HIDDEN..(soft_i + 1) * HIDDEN];
+            if tok == image_id && img.next_soft < img.outputs.n_soft {
+                let soft_i = img.next_soft;
+                let src = &img.outputs.embeddings[soft_i * HIDDEN..(soft_i + 1) * HIDDEN];
                 embeddings[i * HIDDEN..(i + 1) * HIDDEN].copy_from_slice(src);
-                self.image_soft_cursor += 1;
-            } else if tok == eoi_id && img.eoi.len() >= HIDDEN {
-                embeddings[i * HIDDEN..(i + 1) * HIDDEN].copy_from_slice(&img.eoi[..HIDDEN]);
+                img.next_soft += 1;
+            } else if tok == eoi_id && img.outputs.eoi.len() >= HIDDEN {
+                embeddings[i * HIDDEN..(i + 1) * HIDDEN].copy_from_slice(&img.outputs.eoi[..HIDDEN]);
             }
         }
     }
@@ -472,8 +500,7 @@ pub struct GenStats {
     pub decode_ms: f64,
     /// One entry per decode step after prefill.
     pub steps: Vec<StepTiming>,
-    /// Ended on a stop token or stop string rather than a length limit.
-    pub stopped: bool,
+    pub finish: FinishReason,
 }
 
 impl GenStats {
@@ -495,27 +522,40 @@ pub struct StepTiming {
     pub kv_ms: f64,
 }
 
-fn materialize_aimodel(sha: &str, files: &[(String, Vec<u8>)]) -> io::Result<PathBuf> {
-    let dir = aimodel_dir(sha);
-    fs::create_dir_all(&dir)?;
+/// The extracted `.aimodel` directory of a bundle.
+enum AimodelCache {
+    Ready(PathBuf),
+    /// Absent or incomplete: extract into it.
+    Missing(PathBuf),
+}
+
+impl AimodelCache {
+    /// Files are renamed into place only once fully written, so presence means complete.
+    fn probe(dir: PathBuf) -> Self {
+        let complete = ["main.hash", "main.mlirb", "metadata.json"]
+            .iter()
+            .all(|f| fs::metadata(dir.join(f)).map_or(false, |m| m.len() > 0));
+        if complete {
+            Self::Ready(dir)
+        } else {
+            Self::Missing(dir)
+        }
+    }
+}
+
+fn materialize_aimodel(dir: &Path, files: &[(String, Vec<u8>)]) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
     for (name, data) in files {
         let path = dir.join(name);
         let tmp = dir.join(format!("{name}.tmp"));
         fs::write(&tmp, data)?;
         fs::rename(&tmp, &path)?;
     }
-    Ok(dir)
+    Ok(())
 }
 
 fn aimodel_dir(sha: &str) -> PathBuf {
     dirs_cache().join(format!("{sha}.aimodel"))
-}
-
-/// Files are renamed into place only once fully written, so presence means complete.
-fn aimodel_complete(dir: &Path) -> bool {
-    ["main.hash", "main.mlirb", "metadata.json"]
-        .iter()
-        .all(|f| fs::metadata(dir.join(f)).map_or(false, |m| m.len() > 0))
 }
 
 fn dirs_cache() -> PathBuf {
@@ -686,25 +726,32 @@ pub fn run_cli(
                 break;
             }
             let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('/') {
-                match line {
-                    "/exit" | "/quit" => break,
-                    "/clear" | "/reset" => {
-                        history = system.clone();
-                        eprintln!("Conversation cleared.");
-                    }
-                    "/thinking" => {
-                        hide_thinking = !hide_thinking;
-                        engine.set_enable_thinking(!hide_thinking);
-                        eprintln!("Thinking {}.", if hide_thinking { "off" } else { "on" });
-                    }
-                    _ => eprintln!("Unknown command {line} (/clear, /reset, /thinking, /exit, /quit)"),
+            // Apart from `/effort`, commands here are whole lines: `/exit now` is unknown.
+            let bare = !line.contains(char::is_whitespace);
+            let line = match ReplInput::parse(line) {
+                ReplInput::Empty => continue,
+                ReplInput::Exit if bare => break,
+                ReplInput::Clear if bare => {
+                    history = system.clone();
+                    eprintln!("Conversation cleared.");
+                    continue;
                 }
-                continue;
-            }
+                ReplInput::ToggleThinking if bare => {
+                    hide_thinking = !hide_thinking;
+                    engine.set_enable_thinking(!hide_thinking);
+                    eprintln!("Thinking {}.", if hide_thinking { "off" } else { "on" });
+                    continue;
+                }
+                ReplInput::Effort(_) => {
+                    eprintln!("This model has no effort setting.");
+                    continue;
+                }
+                ReplInput::Message(text) => text,
+                _ => {
+                    eprintln!("Unknown command {line} (/clear, /reset, /thinking, /exit, /quit)");
+                    continue;
+                }
+            };
             if !templated {
                 history.clear();
             }
@@ -718,8 +765,11 @@ pub fn run_cli(
                 formatter.push(piece, &mut stdout).is_ok()
             });
             match result {
-                Ok(_) => {
+                Ok(stats) => {
                     let _ = formatter.finish(&mut stdout);
+                    if stats.finish == FinishReason::Length {
+                        eprintln!("[reply cut off at {max_tokens} tokens; raise --max-tokens]");
+                    }
                     let answer = answer_text(&engine.tokenizer.decode(&generated));
                     history.push(ChatMessage::assistant(answer));
                 }

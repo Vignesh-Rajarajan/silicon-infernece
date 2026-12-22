@@ -1,6 +1,10 @@
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::convert::Infallible;
 use std::env;
 use std::io::{self, BufRead, Write};
+#[cfg(target_os = "macos")]
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -14,15 +18,23 @@ use silicon_infer::decision::{
     default_temperature, encode_decision_prompt, score_labels, DecisionResult,
 };
 use silicon_infer::engine::AnyCpuEngine;
+use silicon_infer::generation::FinishReason;
+#[cfg(target_os = "macos")]
+use silicon_infer::generation::{generate, DecodeParams, Forward, StopCheck, StopText};
 use silicon_infer::gguf::GgufFile;
 use silicon_infer::mmap::MmapFile;
+use silicon_infer::mode::{resolve, Mode, ModeFlags, ModelKind};
 use silicon_infer::model::inkling::ForwardOpts;
 use silicon_infer::model::{CpuModel, ModelConfig};
 use silicon_infer::sampler::Sampler;
 use silicon_infer::tokenizer::Tokenizer;
 
 #[cfg(target_os = "macos")]
-use silicon_infer::metal::{percentiles, AnyMetalModel, MetalTokenStats, M2_PEAK_BW_GBS};
+use silicon_infer::metal::{
+    percentiles, AnyMetalModel, CachePlan, MetalSession, MetalTokenStats, M2_PEAK_BW_GBS,
+};
+#[cfg(target_os = "macos")]
+use silicon_infer::repl::{inkling_tail, Conversation, Phase, ReplInput, TurnPrompt};
 #[cfg(target_os = "macos")]
 use silicon_infer::server::{run_metal_server, ServerConfig};
 
@@ -1053,6 +1065,7 @@ fn run_metal(
 
     let prompt_ids = tok.encode_prompt(rendered_prompt, !cfg.is_inkling());
     assert!(!prompt_ids.is_empty(), "prompt encoded to 0 tokens");
+    require_fits_context(prompt_ids.len(), state.max_ctx());
 
     if !cli.chat && !cli.bench {
         print!("{}", cli.prompt);
@@ -1066,9 +1079,7 @@ fn run_metal(
 
     // Decode loop
     let mut history = prompt_ids.clone();
-    let mut generated_text = String::new();
     let mut token_stats: Vec<MetalTokenStats> = Vec::with_capacity(cli.max_tokens);
-    let mut generated_tokens = 0usize;
     let mut formatter = ChatStreamFormatter::new(cli.hide_thinking, cli.raw_tags);
     let mut stdout = io::stdout();
 
@@ -1089,36 +1100,28 @@ fn run_metal(
     }
 
     let td0 = Instant::now();
-    for step in 0..cli.max_tokens {
-        let next_id = sampler.sample(&last_logits, &history);
-        if stop.is_stop_token(next_id) {
-            break;
-        }
-        let piece = tok.decode(&[next_id]);
-        generated_text.push_str(&piece);
-        generated_tokens += 1;
-        history.push(next_id);
-
-        if !cli.bench {
-            if cli.chat {
-                let _ = formatter.push(&piece, &mut stdout);
-            } else {
-                let _ = write!(stdout, "{piece}");
-                let _ = stdout.flush();
+    let params = DecodeParams {
+        sampler: &mut sampler,
+        stop: &stop,
+        max_tokens: cli.max_tokens,
+        stop_check: StopCheck::AfterEmit,
+        stop_text: StopText::Pieces,
+    };
+    let Ok(run) = generate(
+        params,
+        &mut last_logits,
+        &mut history,
+        |ids| tok.decode(ids),
+        |id, logits| {
+            if state.pos() >= state.max_ctx() {
+                return Ok::<_, Infallible>(Forward::ContextFull);
             }
-        }
-
-        if stop.matches_stop_string(&generated_text) {
-            break;
-        }
-
-        if step + 1 < cli.max_tokens {
-            let (logits, st) = model.forward_token(next_id, &mut state, true);
-            last_logits = logits;
+            let (next, st) = model.forward_token(id, &mut state, true);
+            *logits = next;
             if cli.bench {
                 eprintln!(
                     "{:>4} | {:>9.2} | {:>9.2} | {:>10.1} | {:>9.2} | {:>9.1}%",
-                    step + 1,
+                    token_stats.len() + 1,
                     st.wall_ms,
                     st.gpu_ms,
                     st.bytes_read as f64 / 1e6,
@@ -1127,8 +1130,22 @@ fn run_metal(
                 );
             }
             token_stats.push(st);
-        }
-    }
+            Ok(Forward::Done)
+        },
+        |_, piece| {
+            if !cli.bench {
+                if cli.chat {
+                    let _ = formatter.push(piece, &mut stdout);
+                } else {
+                    let _ = write!(stdout, "{piece}");
+                    let _ = stdout.flush();
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    );
+    let generated_tokens = run.ids.len();
+    let generated_text = run.text;
     let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
 
     if !cli.bench {
@@ -1139,6 +1156,10 @@ fn run_metal(
         }
     } else {
         println!("\n{}{}", if cli.chat { "" } else { &cli.prompt }, generated_text);
+    }
+
+    if run.finish == FinishReason::ContextFull {
+        report_context_full(state.max_ctx());
     }
 
     let decode_fwds = token_stats.len();
@@ -1195,7 +1216,10 @@ fn run_metal(
         );
     }
 
-    if cli.profile {
+    // The single-token profile runs one more forward, which needs a free position.
+    if cli.profile && state.pos() >= state.max_ctx() {
+        eprintln!("\n[profile] skipped: the context is full; raise --ctx-size");
+    } else if cli.profile {
         if let (AnyMetalModel::Inkling2(m), silicon_infer::metal::AnyMetalState::Inkling2(st)) =
             (&model, &mut state)
         {
@@ -1286,9 +1310,10 @@ fn run_metal_repl(
 ) {
     let t0 = Instant::now();
     let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
-    let mut state = model
+    let state = model
         .new_state_with_max_ctx(cli.ctx_size)
         .expect("MetalState alloc failed");
+    let mut session = MetalSession::new(state);
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut tmpl = ChatTemplate::from_gguf(gguf).ok();
@@ -1301,14 +1326,11 @@ fn run_metal_repl(
 
     let mut effort = cli.reasoning_effort.clone();
     let mut hide_thinking = cli.hide_thinking;
-    let mut turn = 0usize;
+    let system = cli.system_prompt.as_deref();
+    let mut conversation = Conversation::new(cfg.is_inkling(), system);
+    let mut turns = 0usize;
+    // The sampler's view of the session, for the repetition penalty.
     let mut history: Vec<u32> = Vec::new();
-    let mut pending_tail: Vec<u32> = Vec::new();
-    let mut cached_tokens: Vec<u32> = Vec::new();
-    let mut chat_history: Vec<ChatMessage> = Vec::new();
-    if let Some(sys) = &cli.system_prompt {
-        chat_history.push(ChatMessage::system(sys));
-    }
 
     eprintln!(
         "Loaded {} ({}) on Metal ({}) in {:.2} ms | REPL (max_tokens={}, max_ctx={}, effort={})",
@@ -1317,7 +1339,7 @@ fn run_metal_repl(
         model.dev().name(),
         load_ms,
         cli.max_tokens,
-        state.max_ctx(),
+        session.max_ctx(),
         effort.as_ref().map_or_else(|| "default".to_string(), ToString::to_string),
     );
     eprintln!("Commands: /clear (reset KV), /thinking (toggle thinking), /effort <f|level>, /exit");
@@ -1334,234 +1356,225 @@ fn run_metal_repl(
             println!();
             break;
         };
-        let input = raw_line.trim();
-        if input.is_empty() {
-            continue;
-        }
-
-        if input.starts_with('/') {
-            let mut parts = input.splitn(2, char::is_whitespace);
-            let cmd = parts.next().unwrap_or("");
-            let arg = parts.next().map(str::trim).unwrap_or("");
-            match cmd {
-                "/exit" | "/quit" => break,
-                "/clear" | "/reset" => {
-                    state.reset();
-                    history.clear();
-                    pending_tail.clear();
-                    cached_tokens.clear();
-                    chat_history.clear();
-                    if let Some(sys) = &cli.system_prompt {
-                        chat_history.push(ChatMessage::system(sys));
-                    }
-                    turn = 0;
-                    eprintln!("[cleared KV cache]");
-                }
-                "/thinking" => {
-                    hide_thinking = !hide_thinking;
-                    eprintln!(
-                        "[thinking display: {}]",
-                        if hide_thinking { "hidden" } else { "shown" }
-                    );
-                }
-                "/effort" => {
-                    if arg.is_empty() {
-                        eprintln!(
-                            "[effort: {}]",
-                            effort.as_ref().map_or_else(|| "default".to_string(), ToString::to_string)
-                        );
-                    } else {
-                        match arg.parse::<ReasoningEffort>() {
-                            Ok(v) => {
-                                if turn > 0 && cfg.is_inkling() {
-                                    eprintln!("[effort set to {v} — run /clear to apply to a fresh session]");
-                                } else {
-                                    eprintln!("[effort set to {v}]");
-                                }
-                                effort = Some(v);
-                            }
-                            Err(e) => eprintln!("[{e}]"),
+        let input = match ReplInput::parse(&raw_line) {
+            ReplInput::Empty => continue,
+            ReplInput::Exit => break,
+            ReplInput::Clear => {
+                session.reset();
+                history.clear();
+                conversation = Conversation::new(cfg.is_inkling(), system);
+                turns = 0;
+                eprintln!("[cleared KV cache]");
+                continue;
+            }
+            ReplInput::ToggleThinking => {
+                hide_thinking = !hide_thinking;
+                eprintln!(
+                    "[thinking display: {}]",
+                    if hide_thinking { "hidden" } else { "shown" }
+                );
+                continue;
+            }
+            ReplInput::Effort(None) => {
+                eprintln!(
+                    "[effort: {}]",
+                    effort.as_ref().map_or_else(|| "default".to_string(), ToString::to_string)
+                );
+                continue;
+            }
+            ReplInput::Effort(Some(arg)) => {
+                match arg.parse::<ReasoningEffort>() {
+                    Ok(v) => {
+                        if matches!(conversation, Conversation::Incremental { phase: Phase::Open { .. } }) {
+                            eprintln!("[effort set to {v} — run /clear to apply to a fresh session]");
+                        } else {
+                            eprintln!("[effort set to {v}]");
                         }
+                        effort = Some(v);
                     }
+                    Err(e) => eprintln!("[{e}]"),
                 }
-                _ => {
-                    eprintln!("[unknown command '{cmd}' — try /clear, /thinking, /effort <f|level>, /exit]");
-                }
+                continue;
             }
-            continue;
-        }
+            ReplInput::Unknown(cmd) => {
+                eprintln!("[unknown command '{cmd}' — try /clear, /thinking, /effort <f|level>, /exit]");
+                continue;
+            }
+            ReplInput::Message(text) => text,
+        };
 
-        // Set when the rendered prompt leaves `<think>` open for this turn.
-        let mut open_think = false;
-        let turn_ids: Vec<u32> = if cfg.is_inkling() {
-            if turn == 0 {
-                let mut msgs = Vec::new();
-                if let Some(sys) = &cli.system_prompt {
-                    msgs.push(ChatMessage::system(sys));
-                }
-                msgs.push(ChatMessage::user(input));
-                let rendered = tmpl
-                    .as_ref()
-                    .expect("Inkling-2 GGUF missing tokenizer.chat_template")
-                    .render(&msgs, effort.as_ref());
-                match rendered {
-                    Ok(rendered) => tok.encode(&rendered),
-                    Err(e) => {
-                        eprintln!("Failed to render chat template: {e}");
-                        continue;
-                    }
-                }
-            } else {
-                let mut ids = std::mem::take(&mut pending_tail);
-                let turn_str = format!("<|message_user|><|content_text|>{input}<|end_message|>");
-                ids.extend(tok.encode(&turn_str));
-                ids
-            }
-        } else {
-            chat_history.push(ChatMessage::user(input));
-            let rendered = match &tmpl {
-                Some(t) => match t.render(&chat_history, effort.as_ref()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("Failed to render chat template: {e}");
-                        chat_history.pop();
-                        continue;
-                    }
-                },
+        let prepared = conversation.prepare(
+            system,
+            input,
+            |msgs| match &tmpl {
+                Some(t) => t.render(msgs, effort.as_ref()),
                 None => {
+                    assert!(!cfg.is_inkling(), "Inkling-2 GGUF missing tokenizer.chat_template");
                     let mut s = String::new();
-                    for m in &chat_history {
+                    for m in msgs {
                         s.push_str(&format!("{}: {}\n", m.role, m.content));
                     }
                     s.push_str("assistant: ");
-                    s
+                    Ok(s)
                 }
-            };
-            open_think = ends_in_open_think(&rendered);
-            let full_ids = tok.encode_prompt(&rendered, true);
-            if !cached_tokens.is_empty()
-                && cached_tokens.len() < full_ids.len()
-                && full_ids.starts_with(cached_tokens.as_slice())
-                && state.pos() == cached_tokens.len()
-            {
-                full_ids[cached_tokens.len()..].to_vec()
-            } else {
-                state.reset();
-                history.clear();
-                cached_tokens.clear();
-                full_ids
+            },
+            |rendered, full| {
+                if full {
+                    tok.encode_prompt(rendered, true)
+                } else {
+                    tok.encode(rendered)
+                }
+            },
+        );
+        let turn = match prepared {
+            Ok(turn) => turn,
+            Err(e) => {
+                eprintln!("Failed to render chat template: {e}");
+                continue;
             }
         };
 
-        if state.pos() + turn_ids.len() + 2 >= state.max_ctx() {
-            eprintln!(
-                "[context limit reached ({}/{} tokens) — run /clear to start a fresh session]",
-                state.pos(),
-                state.max_ctx()
-            );
-            if !cfg.is_inkling() {
-                chat_history.pop();
+        // Plan first: a refused message must leave the cache and the conversation alone.
+        let (plan, turn_ids) = match &turn.prompt {
+            TurnPrompt::Full(ids) => {
+                let plan = session.plan(ids);
+                (Some(plan), ids[plan.reused()..].to_vec())
             }
+            TurnPrompt::Append(ids) => (None, ids.clone()),
+        };
+        let needed = plan.map_or(session.pos(), CachePlan::reused) + turn_ids.len();
+        if needed + 2 >= session.max_ctx() {
+            eprintln!(
+                "[context limit: this message needs {needed} of {} tokens, leaving no room to reply — run /clear to start a fresh session]",
+                session.max_ctx()
+            );
             continue;
+        }
+        if let Some(plan) = plan {
+            session.apply(plan);
+            if plan == CachePlan::Restart {
+                history.clear();
+            }
         }
 
         let tp0 = Instant::now();
-        let (mut last_logits, prefill_stats) = model.prefill(&turn_ids, &mut state);
+        let (mut last_logits, prefill_stats) = session.prefill(&model, &turn_ids);
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
         history.extend_from_slice(&turn_ids);
-        cached_tokens.extend_from_slice(&turn_ids);
 
         let mut formatter = ChatStreamFormatter::new(hide_thinking, cli.raw_tags);
-        let mut generated_text = String::new();
-        let mut generated_tokens = 0usize;
-        let mut decode_fwds = 0usize;
-        let mut last_gen_id: Option<u32> = None;
-        let mut unforwarded_id: Option<u32> = None;
-
-        if open_think {
+        if turn.open_think {
             let _ = formatter.start_in_thinking(&mut stdout);
         }
 
         let td0 = Instant::now();
-        for step in 0..cli.max_tokens {
-            let next_id = sampler.sample(&last_logits, &history);
-            if stop.is_stop_token(next_id) {
-                break;
-            }
-            let piece = tok.decode(&[next_id]);
-            generated_text.push_str(&piece);
-            generated_tokens += 1;
-            history.push(next_id);
-            last_gen_id = Some(next_id);
-            unforwarded_id = Some(next_id);
-
-            let _ = formatter.push(&piece, &mut stdout);
-
-            if stop.matches_stop_string(&generated_text) {
-                break;
-            }
-
-            if step + 1 < cli.max_tokens {
-                if state.pos() + 1 >= state.max_ctx() {
+        let params = DecodeParams {
+            sampler: &mut sampler,
+            stop: &stop,
+            max_tokens: cli.max_tokens,
+            stop_check: StopCheck::AfterEmit,
+            stop_text: StopText::Pieces,
+        };
+        let Ok(run) = generate(
+            params,
+            &mut last_logits,
+            &mut history,
+            |ids| tok.decode(ids),
+            |id, logits| {
+                if session.pos() + 1 >= session.max_ctx() {
                     eprintln!("\n[context limit reached mid-turn — run /clear]");
-                    break;
+                    return Ok::<_, Infallible>(Forward::ContextFull);
                 }
-                let (logits, _) = model.forward_token(next_id, &mut state, true);
-                last_logits = logits;
-                cached_tokens.push(next_id);
-                decode_fwds += 1;
-                unforwarded_id = None;
-            }
-        }
+                *logits = session.forward(&model, id).0;
+                Ok(Forward::Done)
+            },
+            |_, piece| {
+                let _ = formatter.push(piece, &mut stdout);
+                ControlFlow::Continue(())
+            },
+        );
         let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
         let _ = formatter.finish(&mut stdout);
-
-        if cfg.is_inkling() {
-            if let Some(uid) = unforwarded_id {
-                pending_tail.push(uid);
-            }
-            if let Some(em_id) = end_msg_id {
-                if last_gen_id != Some(em_id) {
-                    pending_tail.push(em_id);
-                }
-            }
-        } else {
-            let (reasoning, answer) = if tmpl.as_ref().is_some_and(ChatTemplate::uses_reasoning_content) {
-                split_reasoning(&generated_text, open_think)
-            } else {
-                (None, generated_text.trim().to_string())
-            };
-            chat_history.push(ChatMessage::assistant(answer).with_reasoning(reasoning));
+        if run.finish == FinishReason::Length {
+            eprintln!("[reply cut off at {} tokens; raise --max-tokens]", cli.max_tokens);
         }
 
-        turn += 1;
+        let (reasoning, answer) = if tmpl.as_ref().is_some_and(ChatTemplate::uses_reasoning_content) {
+            split_reasoning(&run.text, turn.open_think)
+        } else {
+            (None, run.text.trim().to_string())
+        };
+        let tail = inkling_tail(run.pending, run.ids.last().copied(), end_msg_id);
+        conversation.commit(turn, ChatMessage::assistant(answer).with_reasoning(reasoning), tail);
+
+        turns += 1;
         let prefill_gpu_tok_s = if prefill_stats.gpu_ms > 0.0 {
             turn_ids.len() as f64 / (prefill_stats.gpu_ms / 1000.0)
         } else {
             0.0
         };
-        let decode_tok_s = if decode_ms > 0.0 && decode_fwds > 0 {
-            decode_fwds as f64 / (decode_ms / 1000.0)
+        let decode_tok_s = if decode_ms > 0.0 && run.forwards > 0 {
+            run.forwards as f64 / (decode_ms / 1000.0)
         } else {
             0.0
         };
         eprintln!(
             "[turn {} | prefill: {} tok, {:.1} ms gpu ({:.1} tok/s), {:.1} ms wall | decode: {} tok ({:.2} tok/s) | ctx: {}/{}]",
-            turn,
+            turns,
             turn_ids.len(),
             prefill_stats.gpu_ms,
             prefill_gpu_tok_s,
             prefill_ms,
-            generated_tokens,
+            run.ids.len(),
             decode_tok_s,
-            state.pos(),
-            state.max_ctx(),
+            session.pos(),
+            session.max_ctx(),
         );
     }
 }
 
+/// A prompt may fill the context exactly, but not exceed it.
+fn require_fits_context(prompt_tokens: usize, max_ctx: usize) {
+    if prompt_tokens > max_ctx {
+        eprintln!("error: prompt is {prompt_tokens} tokens; the context holds {max_ctx} (raise --ctx-size)");
+        process::exit(1);
+    }
+}
+
+fn report_context_full(max_ctx: usize) {
+    eprintln!("[context limit reached ({max_ctx} tokens); raise --ctx-size]");
+}
+
+/// Resolves the mode, warning about flags that lose; exits on a combination that cannot run.
+fn resolve_mode(cli: &Cli, kind: ModelKind) -> Mode {
+    let flags = ModeFlags {
+        check: cli.check,
+        bench: cli.bench,
+        profile: cli.profile,
+        chat: cli.chat,
+        repl: cli.repl,
+        serve: cli.serve,
+        decide: cli.decide,
+        raw: cli.raw,
+    };
+    let resolved = resolve(flags, kind, cli.backend == Backend::Metal).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(1);
+    });
+    for flag in &resolved.ignored {
+        eprintln!("warning: {flag} is ignored with {}", resolved.winner);
+    }
+    resolved.mode
+}
+
 fn main() {
     let cli = parse_cli();
+
+    match (&cli.state, &cli.question) {
+        (Some(_), None) => eprintln!("warning: --state without --question does not form a structured decision"),
+        (None, Some(_)) => eprintln!("warning: --question without --state does not form a structured decision"),
+        _ => {}
+    }
 
     let litertlm_magic = std::fs::File::open(&cli.model_path)
         .ok()
@@ -1573,28 +1586,22 @@ fn main() {
         })
         .unwrap_or(false);
     if silicon_infer::litertlm::is_litertlm_path(&cli.model_path) || litertlm_magic {
-        let unsupported = [
-            (cli.check, "--check"),
-            (cli.decide, "--decide"),
-            (cli.profile, "--profile"),
-            (cli.bench && (cli.repl || cli.serve), "--bench with --repl or --serve"),
-        ];
-        if let Some((_, flag)) = unsupported.iter().find(|(set, _)| *set) {
-            eprintln!("error: {flag} is not supported for .litertlm models");
-            process::exit(1);
-        }
-        // `--repl` implies `--chat`, so `--raw` has to win there to keep turns independent.
-        let chat = !cli.raw || (cli.chat && !cli.repl);
+        let (chat, repl, serve, bench) = match resolve_mode(&cli, ModelKind::LiteRtLm) {
+            Mode::Serve => (true, false, true, false),
+            Mode::Repl { chat } => (chat, true, false, false),
+            Mode::Generate { chat, bench, .. } => (chat, false, false, bench),
+            Mode::Check { .. } | Mode::Decide => unreachable!("rejected for .litertlm"),
+        };
         if let Err(e) = silicon_infer::litertlm::gemma4::run_cli(
             &cli.model_path,
             &cli.prompt,
             cli.system_prompt.as_deref(),
             chat,
-            cli.repl,
-            cli.serve,
+            repl,
+            serve,
             cli.hide_thinking || cli.no_think,
             cli.raw_tags,
-            cli.greedy || (cli.bench && !cli.temp_flag),
+            cli.greedy || (bench && !cli.temp_flag),
             cli.max_tokens,
             cli.temp,
             cli.top_k,
@@ -1606,7 +1613,7 @@ fn main() {
             cli.image.as_deref(),
             &cli.host,
             cli.port,
-            cli.bench,
+            bench,
         ) {
             eprintln!("LiteRT-LM / Gemma 4 inference failed: {e}");
             process::exit(1);
@@ -1633,109 +1640,104 @@ fn main() {
         eprintln!("warning: --no-think has no effect; this chat template never reads enable_thinking");
     }
 
-    let mut cli = cli;
-    if !cli.raw && (cli.decide || cfg.is_decision()) {
-        cli.decide = true;
+    #[cfg(not(target_os = "macos"))]
+    if cli.backend == Backend::Metal {
+        eprintln!("--backend metal is only supported on macOS");
+        process::exit(1);
     }
 
-    match cli.backend {
-        Backend::Metal => {
-            #[cfg(target_os = "macos")]
-            {
-                if cli.serve {
-                    let srv_cfg = ServerConfig {
-                        host: cli.host.clone(),
-                        port: cli.port,
-                        max_ctx: cli.ctx_size,
-                        default_max_tokens: cli.max_tokens,
-                        default_effort: cli.reasoning_effort.clone(),
-                        enable_thinking: cli.no_think.then_some(false),
-                        default_temp: if cli.greedy { 0.0 } else { cli.temp },
-                        default_top_k: cli.top_k,
-                        default_top_p: cli.top_p,
-                        default_min_p: cli.min_p,
-                        default_rep_penalty: cli.rep_penalty,
-                        default_seed: cli.seed,
-                    };
-                    run_metal_server(&srv_cfg, &cfg, &gguf, &mmap, &tok);
-                } else if cli.repl {
-                    run_metal_repl(&cli, &cfg, &gguf, &mmap, &tok);
+    let mode = resolve_mode(&cli, ModelKind::Gguf { decision: cfg.is_decision() });
+    match (cli.backend, mode) {
+        #[cfg(target_os = "macos")]
+        (Backend::Metal, Mode::Serve) => {
+            let srv_cfg = ServerConfig {
+                host: cli.host.clone(),
+                port: cli.port,
+                max_ctx: cli.ctx_size,
+                default_max_tokens: cli.max_tokens,
+                default_effort: cli.reasoning_effort.clone(),
+                enable_thinking: cli.no_think.then_some(false),
+                default_temp: if cli.greedy { 0.0 } else { cli.temp },
+                default_top_k: cli.top_k,
+                default_top_p: cli.top_p,
+                default_min_p: cli.min_p,
+                default_rep_penalty: cli.rep_penalty,
+                default_seed: cli.seed,
+            };
+            run_metal_server(&srv_cfg, &cfg, &gguf, &mmap, &tok);
+        }
+        #[cfg(target_os = "macos")]
+        (Backend::Metal, Mode::Repl { .. }) => run_metal_repl(&cli, &cfg, &gguf, &mmap, &tok),
+        #[cfg(target_os = "macos")]
+        (Backend::Metal, Mode::Check { decide: true }) => {
+            let (_llama, dcfg) = require_decision_config(&cfg);
+            let structured = cli.state.is_some() && cli.question.is_some();
+            let (_codes, labels) = option_codes_and_labels(dcfg, &cli.options, structured);
+            let prompt_ids = encode_decision_prompt(
+                &tok,
+                dcfg,
+                if cli.prompt_explicit {
+                    &cli.prompt
                 } else {
-                    if cli.decide {
-                        if cli.check {
-                            let (_llama, dcfg) = require_decision_config(&cfg);
-                            let structured = cli.state.is_some() && cli.question.is_some();
-                            let (_codes, labels) =
-                                option_codes_and_labels(dcfg, &cli.options, structured);
-                            let prompt_ids = encode_decision_prompt(
-                                &tok,
-                                dcfg,
-                                if cli.prompt_explicit {
-                                    &cli.prompt
-                                } else {
-                                    "The capital of France is Paris."
-                                },
-                                cli.state.as_deref(),
-                                cli.question.as_deref(),
-                                &labels,
-                            )
-                            .unwrap_or_else(|e| {
-                                eprintln!("Failed to build decision prompt: {e}");
-                                process::exit(1);
-                            });
-                            run_noncausal_check(&cli, &cfg, &gguf, &mmap, &tok, &prompt_ids);
-                        } else {
-                            run_metal_decide(&cli, &cfg, &gguf, &mmap, &tok);
-                        }
-                    } else {
-                        let rendered_prompt = render_prompt(&cli, &gguf);
-                        if cli.check {
-                            if !cfg.is_causal() {
-                                let prompt_ids = tok.encode_prompt(&rendered_prompt, true);
-                                run_noncausal_check(&cli, &cfg, &gguf, &mmap, &tok, &prompt_ids);
-                            } else {
-                                run_metal_check(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
-                            }
-                        } else {
-                            run_metal(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
-                        }
-                    }
-                }
-                return;
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                eprintln!("--backend metal is only supported on macOS");
+                    "The capital of France is Paris."
+                },
+                cli.state.as_deref(),
+                cli.question.as_deref(),
+                &labels,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to build decision prompt: {e}");
                 process::exit(1);
+            });
+            run_noncausal_check(&cli, &cfg, &gguf, &mmap, &tok, &prompt_ids);
+        }
+        #[cfg(target_os = "macos")]
+        (Backend::Metal, Mode::Decide) => run_metal_decide(&cli, &cfg, &gguf, &mmap, &tok),
+        #[cfg(target_os = "macos")]
+        (Backend::Metal, Mode::Check { decide: false }) => {
+            let rendered_prompt = render_prompt(&cli, &gguf);
+            if !cfg.is_causal() {
+                let prompt_ids = tok.encode_prompt(&rendered_prompt, true);
+                run_noncausal_check(&cli, &cfg, &gguf, &mmap, &tok, &prompt_ids);
+            } else {
+                run_metal_check(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
             }
         }
-        Backend::Cpu => {
-            if cli.repl || cli.serve {
-                eprintln!("--repl and --serve currently require --backend metal (macOS)");
-                process::exit(1);
-            }
+        #[cfg(target_os = "macos")]
+        (Backend::Metal, Mode::Generate { .. }) => {
+            let rendered_prompt = render_prompt(&cli, &gguf);
+            run_metal(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
+        }
+        #[cfg(not(target_os = "macos"))]
+        (Backend::Metal, _) => unreachable!("rejected above"),
+        (Backend::Cpu, Mode::Decide) => run_cpu_decide(&cli, &cfg, &gguf, &mmap, &tok),
+        (Backend::Cpu, Mode::Generate { .. }) => {
+            run_cpu(&cli, &cfg, &gguf, &mmap, &tok, t0);
+        }
+        (Backend::Cpu, Mode::Serve | Mode::Repl { .. } | Mode::Check { .. }) => {
+            unreachable!("resolve rejects or replaces these on the CPU")
         }
     }
+}
 
-    if cli.decide {
-        if cli.check {
-            eprintln!("--check requires --backend metal");
-            process::exit(1);
-        }
-        run_cpu_decide(&cli, &cfg, &gguf, &mmap, &tok);
-        return;
-    }
-
-    let rendered_prompt = render_prompt(&cli, &gguf);
+fn run_cpu(
+    cli: &Cli,
+    cfg: &ModelConfig,
+    gguf: &GgufFile,
+    mmap: &MmapFile,
+    tok: &Tokenizer,
+    t0: Instant,
+) {
+    let rendered_prompt = render_prompt(cli, gguf);
     let prompt_ids = tok.encode_prompt(&rendered_prompt, !cfg.is_inkling());
-    let model = CpuModel::load(cfg.clone(), &gguf, &mmap).expect("Model load failed");
+    let model = CpuModel::load(cfg.clone(), gguf, mmap).expect("Model load failed");
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let opts = ForwardOpts {
         emulate_ggml: cli.emu,
     };
-    let mut sampler = build_sampler(&cli);
-    let stop = StopCriteria::default_for_tokenizer(&tok, cli.stop_strings);
+    let mut sampler = build_sampler(cli);
+    let stop = StopCriteria::default_for_tokenizer(tok, cli.stop_strings.clone());
 
     eprintln!(
         "Loaded {} ({}) in {:.2} ms | emu={} | mode={} | threads={}",
@@ -1749,10 +1751,11 @@ fn main() {
 
     let mut engine = AnyCpuEngine::with_max_ctx(
         &model,
-        &tok,
+        tok,
         opts,
         cli.ctx_size.min(cfg.context_length()),
     );
+    require_fits_context(prompt_ids.len(), engine.max_ctx());
     if !cli.chat {
         print!("{}", cli.prompt);
         let _ = io::stdout().flush();
@@ -1777,6 +1780,9 @@ fn main() {
         println!();
     }
 
+    if stats.finish == FinishReason::ContextFull {
+        report_context_full(engine.max_ctx());
+    }
     eprintln!(
         "\n[timings] prefill: {} tok in {:.1} ms ({:.2} tok/s) | decode: {} tok ({} fwd) in {:.1} ms ({:.1} ms/tok, {:.2} tok/s)",
         stats.prompt_tokens,

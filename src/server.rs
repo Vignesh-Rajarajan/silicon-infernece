@@ -11,7 +11,9 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::convert::Infallible;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,11 +21,15 @@ use serde_json::json;
 use crate::chat::{
     ends_in_open_think, ChatMessage, ChatTemplate, ReasoningEffort, StopCriteria,
 };
+use crate::generation::{
+    generate, DecodeParams, FinishReason, Forward, StopCheck, StopText,
+};
 use crate::gguf::GgufFile;
-use crate::metal::{AnyMetalModel, AnyMetalState};
+use crate::metal::{AnyMetalModel, MetalSession};
 use crate::mmap::MmapFile;
 use crate::model::ModelConfig;
 use crate::sampler::Sampler;
+use crate::stream::{ChannelParser, StreamEvent};
 use crate::tokenizer::Tokenizer;
 
 pub struct ServerConfig {
@@ -156,74 +162,26 @@ struct Usage {
     total_tokens: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApiSection {
-    Idle,
-    Thinking,
-    Answer,
-}
-
-struct TagRouter {
-    section: ApiSection,
-    /// Set by `<|channel>` only: the next piece may be the `thought` channel label.
-    channel_label: bool,
-    /// Set by `</think>` only: the blank lines separating it from the answer are dropped.
-    after_think: bool,
-}
-
-enum RoutedPiece<'a> {
-    Skip,
-    Reasoning(&'a str),
-    Content(&'a str),
-}
-
-impl TagRouter {
-    fn new() -> Self {
-        Self {
-            section: ApiSection::Idle,
-            channel_label: false,
-            after_think: false,
-        }
-    }
-
-    fn route<'a>(&mut self, piece: &'a str) -> RoutedPiece<'a> {
-        let label = std::mem::replace(&mut self.channel_label, piece == "<|channel>");
-        if std::mem::replace(&mut self.after_think, piece == "</think>") && piece.trim().is_empty() {
-            return RoutedPiece::Skip;
-        }
-        match piece {
-            "<|message_model|>" | "<|content_model_end_sampling|>" | "<|think|>" | "<|turn>"
-            | "<turn|>" => RoutedPiece::Skip,
-            "<|content_thinking|>" | "<think>" | "<|channel>" => {
-                self.section = ApiSection::Thinking;
-                RoutedPiece::Skip
-            }
-            "<|content_text|>" | "</think>" | "<channel|>" => {
-                self.section = ApiSection::Answer;
-                RoutedPiece::Skip
-            }
-            "<|end_message|>" => {
-                self.section = ApiSection::Idle;
-                RoutedPiece::Skip
-            }
-            other => match self.section {
-                ApiSection::Thinking => {
-                    if label && other.trim() == "thought" {
-                        RoutedPiece::Skip
-                    } else {
-                        RoutedPiece::Reasoning(other)
-                    }
-                }
-                ApiSection::Answer | ApiSection::Idle => RoutedPiece::Content(other),
-            },
-        }
-    }
-}
-
 struct HttpRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+}
+
+enum ReadOutcome {
+    Request(HttpRequest),
+    /// The peer closed without sending anything.
+    Closed,
+    /// Already answered with an error.
+    Rejected,
+}
+
+/// The server handles one connection at a time, so a silent peer must not hold it.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn set_io_timeouts(stream: &TcpStream) {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 }
 
 /// Fits a ~48 MB image after base64 expansion.
@@ -233,12 +191,12 @@ fn api_error(message: &str, kind: &str) -> String {
     json!({ "error": { "message": message, "type": kind } }).to_string()
 }
 
-fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> {
+fn read_http_request(stream: &mut TcpStream) -> io::Result<ReadOutcome> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     let n = reader.read_line(&mut request_line)?;
     if n == 0 {
-        return Ok(None);
+        return Ok(ReadOutcome::Closed);
     }
 
     let mut parts = request_line.split_whitespace();
@@ -263,18 +221,18 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
     if content_length > MAX_BODY_BYTES {
         let err = api_error(&format!("request body exceeds {MAX_BODY_BYTES} bytes"), "invalid_request_error");
         write_json_response(stream, 413, "Payload Too Large", &err)?;
-        return Ok(None);
+        return Ok(ReadOutcome::Rejected);
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
 
-    Ok(Some(HttpRequest { method, path, body }))
+    Ok(ReadOutcome::Request(HttpRequest { method, path, body }))
 }
 
-fn write_json_response(
-    stream: &mut TcpStream,
+fn write_json_response<W: Write + ?Sized>(
+    stream: &mut W,
     status: u16,
     reason: &str,
     body: &str,
@@ -305,7 +263,7 @@ fn write_cors_preflight(stream: &mut TcpStream) -> io::Result<()> {
     stream.flush()
 }
 
-fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
+fn write_sse_headers<W: Write + ?Sized>(stream: &mut W) -> io::Result<()> {
     let header = "HTTP/1.1 200 OK\r\n\
                   Content-Type: text/event-stream; charset=utf-8\r\n\
                   Cache-Control: no-cache\r\n\
@@ -317,7 +275,7 @@ fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
     stream.flush()
 }
 
-fn write_sse_event(stream: &mut TcpStream, data: &str) -> io::Result<()> {
+fn write_sse_event<W: Write + ?Sized>(stream: &mut W, data: &str) -> io::Result<()> {
     write!(stream, "data: {data}\n\n")?;
     stream.flush()
 }
@@ -329,6 +287,151 @@ fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Nothing written, so the status is still ours to choose.
+    Waiting,
+    /// SSE headers and the role chunk are out.
+    Streaming,
+    Done,
+    /// A write failed; nothing more is attempted.
+    Disconnected,
+}
+
+/// One chat completion response, streamed as SSE or collected into a JSON body.
+struct Reply<'a> {
+    out: &'a mut dyn Write,
+    stream: bool,
+    phase: Phase,
+    id: String,
+    model: String,
+    created: u64,
+    reasoning: String,
+    content: String,
+}
+
+impl<'a> Reply<'a> {
+    fn new(out: &'a mut dyn Write, stream: bool, id: String, model: String, created: u64) -> Self {
+        Self {
+            out,
+            stream,
+            phase: Phase::Waiting,
+            id,
+            model,
+            created,
+            reasoning: String::new(),
+            content: String::new(),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        matches!(self.phase, Phase::Waiting | Phase::Streaming)
+    }
+
+    fn chunk(&self, delta: serde_json::Value, finish: Option<&str>) -> serde_json::Value {
+        json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+        })
+    }
+
+    fn send(&mut self, data: &str) {
+        if write_sse_event(self.out, data).is_err() {
+            self.phase = Phase::Disconnected;
+        }
+    }
+
+    /// Opens the stream; a JSON reply has nothing to send yet.
+    fn start(&mut self) {
+        if !self.stream || self.phase != Phase::Waiting {
+            return;
+        }
+        if write_sse_headers(self.out).is_err() {
+            self.phase = Phase::Disconnected;
+            return;
+        }
+        self.phase = Phase::Streaming;
+        let role = self.chunk(json!({ "role": "assistant" }), None).to_string();
+        self.send(&role);
+    }
+
+    fn event(&mut self, event: StreamEvent) {
+        let (key, text) = match event {
+            StreamEvent::Reasoning(s) => ("reasoning_content", s),
+            StreamEvent::Answer(s) => ("content", s),
+            _ => return,
+        };
+        if !self.is_open() {
+            return;
+        }
+        if !self.stream {
+            if key == "content" {
+                self.content.push_str(text);
+            } else {
+                self.reasoning.push_str(text);
+            }
+            return;
+        }
+        self.start();
+        if self.phase == Phase::Streaming {
+            let chunk = self.chunk(json!({ key: text }), None).to_string();
+            self.send(&chunk);
+        }
+    }
+
+    fn finish(&mut self, finish: FinishReason, usage: Usage) {
+        self.start();
+        if !self.is_open() {
+            return;
+        }
+        if self.stream {
+            let mut last = self.chunk(json!({}), Some(finish.api_str()));
+            last["usage"] = json!(usage);
+            self.send(&last.to_string());
+            if self.phase == Phase::Streaming {
+                self.send("[DONE]");
+            }
+        } else {
+            let mut msg = json!({ "role": "assistant", "content": self.content });
+            if !self.reasoning.is_empty() {
+                msg["reasoning_content"] = json!(self.reasoning);
+            }
+            let body = json!({
+                "id": self.id,
+                "object": "chat.completion",
+                "created": self.created,
+                "model": self.model,
+                "choices": [{ "index": 0, "message": msg, "finish_reason": finish.api_str() }],
+                "usage": usage
+            })
+            .to_string();
+            if write_json_response(self.out, 200, "OK", &body).is_err() {
+                self.phase = Phase::Disconnected;
+            }
+        }
+        if self.phase != Phase::Disconnected {
+            self.phase = Phase::Done;
+        }
+    }
+
+    /// An error response while the status is unsent, an in-band error event afterwards.
+    fn fail(&mut self, status: u16, kind: &str, message: &str) {
+        let body = api_error(message, kind);
+        let sent = match self.phase {
+            Phase::Waiting => {
+                let reason = if status == 400 { "Bad Request" } else { "Internal Server Error" };
+                write_json_response(self.out, status, reason, &body)
+            }
+            Phase::Streaming => write_sse_event(self.out, &body),
+            Phase::Done | Phase::Disconnected => return,
+        };
+        self.phase = if sent.is_ok() { Phase::Done } else { Phase::Disconnected };
+    }
+}
+
 pub fn run_metal_server(
     srv_cfg: &ServerConfig,
     cfg: &ModelConfig,
@@ -338,9 +441,10 @@ pub fn run_metal_server(
 ) {
     let t0 = Instant::now();
     let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
-    let mut state = model
+    let state = model
         .new_state_with_max_ctx(srv_cfg.max_ctx)
         .expect("MetalState alloc failed");
+    let mut session = MetalSession::new(state);
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let tmpl = ChatTemplate::from_gguf(gguf).ok();
@@ -356,14 +460,13 @@ pub fn run_metal_server(
         cfg.arch(),
         model.dev().name(),
         load_ms,
-        state.max_ctx(),
+        session.max_ctx(),
     );
     eprintln!("Listening on http://{addr}");
     eprintln!("  GET  http://{addr}/v1/models");
     eprintln!("  POST http://{addr}/v1/chat/completions");
 
     let mut req_counter = 0u64;
-    let mut cached_tokens: Vec<u32> = Vec::new();
 
     for incoming in listener.incoming() {
         let mut stream = match incoming {
@@ -374,10 +477,11 @@ pub fn run_metal_server(
             }
         };
         let _ = stream.set_nodelay(true);
+        set_io_timeouts(&stream);
 
         let req = match read_http_request(&mut stream) {
-            Ok(Some(r)) => r,
-            Ok(None) => continue,
+            Ok(ReadOutcome::Request(r)) => r,
+            Ok(ReadOutcome::Closed | ReadOutcome::Rejected) => continue,
             Err(e) => {
                 eprintln!("[http] read error: {e}");
                 continue;
@@ -416,8 +520,7 @@ pub fn run_metal_server(
                     srv_cfg,
                     cfg,
                     &model,
-                    &mut state,
-                    &mut cached_tokens,
+                    &mut session,
                     tok,
                     tmpl.as_ref(),
                 );
@@ -444,8 +547,7 @@ fn handle_chat_completions(
     srv_cfg: &ServerConfig,
     cfg: &ModelConfig,
     model: &AnyMetalModel,
-    state: &mut AnyMetalState,
-    cached_tokens: &mut Vec<u32>,
+    session: &mut MetalSession,
     tok: &Tokenizer,
     tmpl: Option<&ChatTemplate>,
 ) {
@@ -509,13 +611,13 @@ fn handle_chat_completions(
     };
 
     let prompt_ids = tok.encode_prompt(&rendered, !cfg.is_inkling());
-    if prompt_ids.is_empty() || prompt_ids.len() + 2 >= state.max_ctx() {
+    if prompt_ids.is_empty() || prompt_ids.len() + 2 >= session.max_ctx() {
         let err = json!({
             "error": {
                 "message": format!(
                     "Prompt length {} exceeds max_ctx ({})",
                     prompt_ids.len(),
-                    state.max_ctx()
+                    session.max_ctx()
                 ),
                 "type": "invalid_request_error"
             }
@@ -529,7 +631,7 @@ fn handle_chat_completions(
         .max_completion_tokens
         .or(parsed.max_tokens)
         .unwrap_or(srv_cfg.default_max_tokens)
-        .min(state.max_ctx().saturating_sub(prompt_ids.len() + 1));
+        .min(session.max_ctx().saturating_sub(prompt_ids.len() + 1));
 
     let temp = parsed.temperature.unwrap_or(srv_cfg.default_temp);
     let rep_penalty = parsed
@@ -557,183 +659,69 @@ fn handle_chat_completions(
     let completion_id = format!("chatcmpl-si-{req_id}");
     let created = unix_timestamp();
 
-    // Exact KV prefix reuse when the incoming prompt extends `cached_tokens`.
-    let prefill_slice: &[u32] = if !cached_tokens.is_empty()
-        && cached_tokens.len() < prompt_ids.len()
-        && prompt_ids.starts_with(cached_tokens.as_slice())
-        && state.pos() == cached_tokens.len()
-    {
-        &prompt_ids[cached_tokens.len()..]
-    } else {
-        state.reset();
-        cached_tokens.clear();
-        &prompt_ids
-    };
+    // Exact KV prefix reuse when the incoming prompt extends the cached tokens.
+    let plan = session.plan(&prompt_ids);
+    session.apply(plan);
+    let prefill_slice = &prompt_ids[plan.reused()..];
 
     let tp0 = Instant::now();
-    let (mut last_logits, prefill_stats) = model.prefill(prefill_slice, state);
+    let (mut last_logits, prefill_stats) = session.prefill(model, prefill_slice);
     let prefill_wall_ms = tp0.elapsed().as_secs_f64() * 1000.0;
-    cached_tokens.extend_from_slice(prefill_slice);
 
-    if do_stream {
-        if write_sse_headers(stream).is_err() {
-            return;
-        }
-        let role_chunk = json!({
-            "id": completion_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "delta": { "role": "assistant" },
-                "finish_reason": serde_json::Value::Null
-            }]
-        })
-        .to_string();
-        if write_sse_event(stream, &role_chunk).is_err() {
-            return;
-        }
+    let mut reply = Reply::new(stream, do_stream, completion_id, model_name, created);
+    reply.start();
+    if !reply.is_open() {
+        return;
     }
 
     let mut history = prompt_ids.clone();
-    let mut generated_raw = String::new();
-    let mut reasoning_acc = String::new();
-    let mut content_acc = String::new();
-    let mut router = TagRouter::new();
-    if ends_in_open_think(&rendered) {
-        router.route("<think>");
-    }
-    let mut completion_tokens = 0usize;
-    let mut decode_fwds = 0usize;
-    let mut finish_reason = "length";
-    let mut client_disconnected = false;
-
-    let td0 = Instant::now();
-    for step in 0..max_tokens {
-        let next_id = sampler.sample(&last_logits, &history);
-        if stop.is_stop_token(next_id) {
-            finish_reason = "stop";
-            break;
-        }
-        let piece = tok.decode(&[next_id]);
-        generated_raw.push_str(&piece);
-        completion_tokens += 1;
-        history.push(next_id);
-
-        match router.route(&piece) {
-            RoutedPiece::Skip => {}
-            RoutedPiece::Reasoning(s) => {
-                if do_stream {
-                    let chunk = json!({
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "reasoning_content": s },
-                            "finish_reason": serde_json::Value::Null
-                        }]
-                    })
-                    .to_string();
-                    if write_sse_event(stream, &chunk).is_err() {
-                        client_disconnected = true;
-                        break;
-                    }
-                } else {
-                    reasoning_acc.push_str(s);
-                }
-            }
-            RoutedPiece::Content(s) => {
-                if do_stream {
-                    let chunk = json!({
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "content": s },
-                            "finish_reason": serde_json::Value::Null
-                        }]
-                    })
-                    .to_string();
-                    if write_sse_event(stream, &chunk).is_err() {
-                        client_disconnected = true;
-                        break;
-                    }
-                } else {
-                    content_acc.push_str(s);
-                }
-            }
-        }
-
-        if stop.matches_stop_string(&generated_raw) {
-            finish_reason = "stop";
-            break;
-        }
-
-        if step + 1 < max_tokens {
-            if state.pos() + 1 >= state.max_ctx() {
-                finish_reason = "length";
-                break;
-            }
-            let (logits, _) = model.forward_token(next_id, state, true);
-            last_logits = logits;
-            cached_tokens.push(next_id);
-            decode_fwds += 1;
-        }
-    }
-    let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
-
-    let usage = Usage {
-        prompt_tokens: prompt_ids.len(),
-        completion_tokens,
-        total_tokens: prompt_ids.len() + completion_tokens,
+    let mut parser = if ends_in_open_think(&rendered) {
+        ChannelParser::in_open_think()
+    } else {
+        ChannelParser::new()
     };
 
-    if do_stream {
-        if !client_disconnected {
-            let done_chunk = json!({
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_name,
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": finish_reason
-                }],
-                "usage": usage
-            })
-            .to_string();
-            let _ = write_sse_event(stream, &done_chunk);
-            let _ = write_sse_event(stream, "[DONE]");
-        }
-    } else {
-        let mut msg = json!({
-            "role": "assistant",
-            "content": content_acc
-        });
-        if !reasoning_acc.is_empty() {
-            msg["reasoning_content"] = json!(reasoning_acc);
-        }
-        let resp = json!({
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": created,
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "message": msg,
-                "finish_reason": finish_reason
-            }],
-            "usage": usage
-        })
-        .to_string();
-        let _ = write_json_response(stream, 200, "OK", &resp);
-    }
+    let td0 = Instant::now();
+    let params = DecodeParams {
+        sampler: &mut sampler,
+        stop: &stop,
+        max_tokens,
+        stop_check: StopCheck::AfterEmit,
+        stop_text: StopText::Pieces,
+    };
+    let Ok(run) = generate(
+        params,
+        &mut last_logits,
+        &mut history,
+        |ids| tok.decode(ids),
+        |id, logits| {
+            if session.pos() + 1 >= session.max_ctx() {
+                return Ok::<_, Infallible>(Forward::ContextFull);
+            }
+            *logits = session.forward(model, id).0;
+            Ok(Forward::Done)
+        },
+        |_, piece| {
+            reply.event(parser.push(piece));
+            if reply.is_open() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        },
+    );
+    let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
+    let completion_tokens = run.ids.len();
+    let decode_fwds = run.forwards;
+
+    reply.finish(
+        run.finish,
+        Usage {
+            prompt_tokens: prompt_ids.len(),
+            completion_tokens,
+            total_tokens: prompt_ids.len() + completion_tokens,
+        },
+    );
 
     let prefill_gpu_tok_s = if prefill_stats.gpu_ms > 0.0 {
         prefill_slice.len() as f64 / (prefill_stats.gpu_ms / 1000.0)
@@ -755,8 +743,8 @@ fn handle_chat_completions(
         prefill_wall_ms,
         completion_tokens,
         decode_tok_s,
-        finish_reason,
-        if client_disconnected { " [disconnected]" } else { "" },
+        run.finish.as_str(),
+        if run.finish == FinishReason::Cancelled { " [disconnected]" } else { "" },
     );
 }
 
@@ -784,8 +772,9 @@ pub fn run_litertlm_server(
             Ok(s) => s,
             Err(_) => continue,
         };
+        set_io_timeouts(&stream);
         let req = match read_http_request(&mut stream) {
-            Ok(Some(r)) => r,
+            Ok(ReadOutcome::Request(r)) => r,
             _ => continue,
         };
         if req.method == "OPTIONS" {
@@ -902,82 +891,45 @@ fn handle_litertlm_chat(
     let model = parsed.model.unwrap_or_else(|| "gemma-4-E2B-skyfall".into());
     let created = unix_timestamp();
     let id = format!("chatcmpl-litertlm-{created}");
-    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
-        json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
-        })
-    };
 
-    let mut router = TagRouter::new();
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut started = false;
-    let mut connected = true;
+    let mut reply = Reply::new(stream, do_stream, id, model, created);
+    let mut parser = ChannelParser::new();
     let result = engine.generate(&ids, max_tokens, &mut sampler, &stop, |_tok, piece| {
         // Headers wait for the first token so prefill errors can still use a proper status.
-        if do_stream && !started {
-            started = true;
-            connected = write_sse_headers(stream).is_ok()
-                && write_sse_event(stream, &chunk(json!({ "role": "assistant" }), None).to_string()).is_ok();
-        }
-        let (key, text, acc) = match router.route(piece) {
-            RoutedPiece::Skip => return connected,
-            RoutedPiece::Reasoning(s) => ("reasoning_content", s, &mut reasoning),
-            RoutedPiece::Content(s) => ("content", s, &mut content),
-        };
-        if do_stream {
-            connected = connected && write_sse_event(stream, &chunk(json!({ key: text }), None).to_string()).is_ok();
-        } else {
-            acc.push_str(text);
-        }
-        connected
+        reply.start();
+        reply.event(parser.push(piece));
+        reply.is_open()
     });
     let stats = match result {
         Ok(s) => s,
-        Err(e) if started => {
-            // The 200 status is already on the wire; report the failure in-band.
-            return write_sse_event(stream, &api_error(&e.to_string(), "server_error"));
+        Err(e) => {
+            // `InvalidInput` is the request's fault, and can only say so before the 200 is out.
+            if e.kind() == io::ErrorKind::InvalidInput && reply.phase == Phase::Waiting {
+                reply.fail(400, "invalid_request_error", &e.to_string());
+            } else {
+                reply.fail(500, "server_error", &e.to_string());
+            }
+            return Ok(());
         }
-        Err(e) => return Err(e),
     };
-    if !connected {
-        return Ok(());
-    }
-
-    let finish = if stats.stopped { "stop" } else { "length" };
-    let usage = Usage {
-        prompt_tokens: stats.prompt_tokens,
-        completion_tokens: stats.generated_tokens,
-        total_tokens: stats.prompt_tokens + stats.generated_tokens,
-    };
-    if do_stream {
-        if !started {
-            write_sse_headers(stream)?;
-        }
-        let mut last = chunk(json!({}), Some(finish));
-        last["usage"] = json!(usage);
-        // The client may hang up after the last token; that is not a server error.
-        let _ = write_sse_event(stream, &last.to_string());
-        let _ = write_sse_event(stream, "[DONE]");
-        return Ok(());
-    }
-    let mut msg = json!({ "role": "assistant", "content": content });
-    if !reasoning.is_empty() {
-        msg["reasoning_content"] = json!(reasoning);
-    }
-    let resp = json!({
-        "id": id,
-        "object": "chat.completion",
-        "created": created,
-        "model": model,
-        "choices": [{ "index": 0, "message": msg, "finish_reason": finish }],
-        "usage": usage
-    });
-    let _ = write_json_response(stream, 200, "OK", &resp.to_string());
+    reply.finish(
+        stats.finish,
+        Usage {
+            prompt_tokens: stats.prompt_tokens,
+            completion_tokens: stats.generated_tokens,
+            total_tokens: stats.prompt_tokens + stats.generated_tokens,
+        },
+    );
+    eprintln!(
+        "[http] POST /v1/chat/completions | stream={} | prompt={} tok ({:.1} ms) | gen={} tok ({:.2} tok/s) | finish={}{}",
+        do_stream,
+        stats.prompt_tokens,
+        stats.prefill_ms,
+        stats.generated_tokens,
+        stats.decode_tok_s(),
+        stats.finish.as_str(),
+        if stats.finish == FinishReason::Cancelled { " [disconnected]" } else { "" },
+    );
     Ok(())
 }
 
@@ -1080,20 +1032,115 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
-    #[test]
-    fn only_the_channel_label_thought_is_dropped() {
-        let reasoning = |pieces: &[&str]| {
-            let mut router = TagRouter::new();
-            let mut out = String::new();
-            for p in pieces {
-                if let RoutedPiece::Reasoning(s) = router.route(p) {
-                    out.push_str(s);
-                }
+    /// Accepts `left` writes, then fails; `attempts` counts every call.
+    struct FailAfter {
+        left: usize,
+        attempts: usize,
+    }
+
+    impl Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            if self.left == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
-            out
-        };
-        assert_eq!(reasoning(&["<|channel>", "thought", "\n", "A", " thought"]), "\nA thought");
-        assert_eq!(reasoning(&["<think>", "thought"]), "thought");
+            self.left -= 1;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn respond(stream: bool, act: impl FnOnce(&mut Reply)) -> String {
+        let mut out = Vec::new();
+        act(&mut Reply::new(&mut out, stream, "i".into(), "m".into(), 7));
+        String::from_utf8(out).unwrap()
+    }
+
+    fn usage() -> Usage {
+        Usage {
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            total_tokens: 3,
+        }
+    }
+
+    fn whole_reply(reply: &mut Reply) {
+        reply.start();
+        reply.start();
+        reply.event(StreamEvent::ThinkingStarted);
+        reply.event(StreamEvent::Reasoning("why"));
+        reply.event(StreamEvent::Answer("yes"));
+        reply.finish(FinishReason::StopString, usage());
+        // All of these come too late.
+        reply.event(StreamEvent::Answer("late"));
+        reply.finish(FinishReason::Length, usage());
+        reply.fail(500, "server_error", "late");
+    }
+
+    #[test]
+    fn a_stream_has_one_header_one_role_and_one_end() {
+        let out = respond(true, whole_reply);
+        let head = "{\"id\":\"i\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":";
+        let events: Vec<&str> = out.split("\r\n\r\n").nth(1).unwrap().split_terminator("\n\n").collect();
+        assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 1);
+        assert_eq!(
+            events,
+            [
+                format!("data: {head}{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}"),
+                format!("data: {head}{{\"reasoning_content\":\"why\"}},\"finish_reason\":null}}]}}"),
+                format!("data: {head}{{\"content\":\"yes\"}},\"finish_reason\":null}}]}}"),
+                format!("data: {head}{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}}}"),
+                "data: [DONE]".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_json_reply_is_written_once_at_the_end() {
+        let out = respond(false, whole_reply);
+        assert_eq!(out.matches("HTTP/1.1").count(), 1);
+        assert_eq!(
+            out.split("\r\n\r\n").nth(1).unwrap(),
+            "{\"id\":\"i\",\"object\":\"chat.completion\",\"created\":7,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"yes\",\"reasoning_content\":\"why\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}"
+        );
+    }
+
+    #[test]
+    fn a_stream_with_no_tokens_still_names_the_role() {
+        let out = respond(true, |reply| reply.finish(FinishReason::StopToken, usage()));
+        assert_eq!(out.matches("\"role\":\"assistant\"").count(), 1);
+        assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
+    }
+
+    #[test]
+    fn an_error_takes_the_status_only_while_it_is_unsent() {
+        let early = respond(true, |reply| reply.fail(400, "invalid_request_error", "no"));
+        assert!(early.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{early}");
+        let late = respond(true, |reply| {
+            reply.start();
+            reply.fail(500, "server_error", "no");
+            reply.finish(FinishReason::Length, usage());
+        });
+        assert!(late.starts_with("HTTP/1.1 200 OK\r\n"), "{late}");
+        assert!(late.ends_with("data: {\"error\":{\"message\":\"no\",\"type\":\"server_error\"}}\n\n"), "{late}");
+    }
+
+    #[test]
+    fn nothing_is_written_after_a_failed_write() {
+        for stream in [false, true] {
+            for left in 0..6 {
+                let mut out = FailAfter { left, attempts: 0 };
+                let mut reply = Reply::new(&mut out, stream, "i".into(), "m".into(), 7);
+                whole_reply(&mut reply);
+                let phase = reply.phase;
+                assert!(out.attempts <= left + 1, "stream={stream} left={left}");
+                let failed = out.attempts == left + 1;
+                assert_eq!(phase == Phase::Disconnected, failed, "stream={stream} left={left}");
+            }
+        }
     }
 
     #[test]

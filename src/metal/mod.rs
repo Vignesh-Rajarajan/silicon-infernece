@@ -15,6 +15,7 @@ pub mod device;
 pub mod graph;
 pub mod llama;
 pub mod qwen35;
+pub mod session;
 
 use std::io;
 
@@ -23,6 +24,7 @@ pub use device::MetalDevice;
 pub use graph::MetalModel;
 pub use llama::{MetalLlamaModel, MetalLlamaState};
 pub use qwen35::{MetalQwen35Model, MetalQwen35State};
+pub use session::{CachePlan, MetalSession};
 
 use crate::gguf::GgufFile;
 use crate::mmap::MmapFile;

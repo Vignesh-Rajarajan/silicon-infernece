@@ -14,6 +14,7 @@ use minijinja::{context, Environment, Error, ErrorKind, Value};
 use serde::Deserialize;
 
 use crate::gguf::{GgufFile, MetadataValue};
+use crate::stream::{ChannelParser, StreamEvent};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, Clone)]
@@ -370,11 +371,15 @@ impl StopCriteria {
     }
 }
 
+/// What the thinking header has left on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamSection {
-    Idle,
-    Thinking,
-    Answer,
+enum Display {
+    /// No header printed.
+    Fresh,
+    /// Header printed, dim ANSI still open.
+    Dimmed,
+    /// Header printed, ANSI closed.
+    Thought,
 }
 
 /// Formats streamed chat tokens cleanly for terminal display across both Inkling-2
@@ -384,14 +389,8 @@ enum StreamSection {
 pub struct ChatStreamFormatter {
     hide_thinking: bool,
     raw_tags: bool,
-    section: StreamSection,
-    printed_thinking_header: bool,
-    thinking_active_ansi: bool,
-    printed_any_answer: bool,
-    /// Set by `<|channel>` only: the next piece may be the `thought` channel label.
-    channel_label: bool,
-    /// Set by `</think>` only: the blank lines separating it from the answer are dropped.
-    after_think: bool,
+    parser: ChannelParser,
+    display: Display,
 }
 
 impl ChatStreamFormatter {
@@ -399,12 +398,8 @@ impl ChatStreamFormatter {
         Self {
             hide_thinking,
             raw_tags,
-            section: StreamSection::Idle,
-            printed_thinking_header: false,
-            thinking_active_ansi: false,
-            printed_any_answer: false,
-            channel_label: false,
-            after_think: false,
+            parser: ChannelParser::new(),
+            display: Display::Fresh,
         }
     }
 
@@ -423,71 +418,58 @@ impl ChatStreamFormatter {
             return w.flush();
         }
 
-        let label = std::mem::replace(&mut self.channel_label, piece == "<|channel>");
-        if std::mem::replace(&mut self.after_think, piece == "</think>") && piece.trim().is_empty() {
-            return Ok(());
-        }
-        match piece {
-            "<|message_model|>" | "<|content_model_end_sampling|>" | "<|think|>" | "<|turn>"
-            | "<turn|>" => Ok(()),
-            "<|content_thinking|>" | "<think>" | "<|channel>" => {
-                self.section = StreamSection::Thinking;
+        match self.parser.push(piece) {
+            StreamEvent::None => Ok(()),
+            StreamEvent::ThinkingStarted => {
                 if !self.hide_thinking {
                     write!(w, "\x1b[2m[Thinking]\n")?;
-                    self.printed_thinking_header = true;
-                    self.thinking_active_ansi = true;
+                    self.display = Display::Dimmed;
                     w.flush()?;
                 }
                 Ok(())
             }
-            "<|content_text|>" | "</think>" | "<channel|>" => {
-                if self.thinking_active_ansi {
-                    write!(w, "\x1b[0m\n\n")?;
-                    self.thinking_active_ansi = false;
-                } else if self.printed_thinking_header {
-                    write!(w, "\n\n")?;
+            StreamEvent::AnswerStarted => {
+                match self.display {
+                    Display::Dimmed => {
+                        write!(w, "\x1b[0m\n\n")?;
+                        self.display = Display::Thought;
+                    }
+                    Display::Thought => write!(w, "\n\n")?,
+                    Display::Fresh => {}
                 }
-                self.section = StreamSection::Answer;
                 w.flush()
             }
-            "<|end_message|>" => {
-                if self.thinking_active_ansi {
-                    write!(w, "\x1b[0m")?;
-                    self.thinking_active_ansi = false;
-                }
-                self.section = StreamSection::Idle;
+            StreamEvent::MessageEnded => {
+                self.undim(w)?;
                 w.flush()
             }
-            other => {
-                match self.section {
-                    StreamSection::Thinking => {
-                        if label && other.trim() == "thought" {
-                            return Ok(());
-                        }
-                        if !self.hide_thinking {
-                            write!(w, "{other}")?;
-                            w.flush()?;
-                        }
-                    }
-                    StreamSection::Answer | StreamSection::Idle => {
-                        self.printed_any_answer = true;
-                        write!(w, "{other}")?;
-                        w.flush()?;
-                    }
+            StreamEvent::Reasoning(text) => {
+                if !self.hide_thinking {
+                    write!(w, "{text}")?;
+                    w.flush()?;
                 }
                 Ok(())
+            }
+            StreamEvent::Answer(text) => {
+                write!(w, "{text}")?;
+                w.flush()
             }
         }
     }
 
     /// Resets any open ANSI escape sequence and prints a trailing newline.
     pub fn finish<W: io::Write>(&mut self, w: &mut W) -> io::Result<()> {
-        if self.thinking_active_ansi {
-            write!(w, "\x1b[0m")?;
-            self.thinking_active_ansi = false;
-        }
+        self.undim(w)?;
         writeln!(w)?;
         w.flush()
+    }
+
+    fn undim<W: io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        if self.display == Display::Dimmed {
+            write!(w, "\x1b[0m")?;
+            self.display = Display::Thought;
+        }
+        Ok(())
     }
 }
 

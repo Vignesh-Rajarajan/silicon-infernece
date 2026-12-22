@@ -1,11 +1,14 @@
 //! High-level CPU generation engines wrapping `Inkling2Model` (`Engine`) and architecture-agnostic
 //! `CpuModel` (`AnyCpuEngine`), `Tokenizer`, `Sampler`, and `StopCriteria`.
 
+use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::time::Instant;
 
 use crate::chat::StopCriteria;
+use crate::generation::{generate, DecodeParams, FinishReason, Forward, StopCheck, StopText};
 use crate::model::inkling::{ForwardOpts, Inkling2Model};
-use crate::model::kv_cache::ModelState;
+use crate::model::kv_cache::{ModelState, DEFAULT_MAX_CTX};
 use crate::model::{CpuModel, CpuState};
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
@@ -20,6 +23,7 @@ pub struct GenerateStats {
     /// Number of forward passes actually executed during decode (may be `generated_tokens - 1`
     /// since the final sampled token does not need another forward pass).
     pub decode_forward_steps: usize,
+    pub finish: FinishReason,
 }
 
 impl GenerateStats {
@@ -57,11 +61,13 @@ pub struct Engine<'a> {
     pub opts: ForwardOpts,
     pub last_logits: Vec<f32>,
     pub history: Vec<u32>,
+    max_ctx: usize,
 }
 
 impl<'a> Engine<'a> {
     pub fn new(model: &'a Inkling2Model<'a>, tok: &'a Tokenizer, opts: ForwardOpts) -> Self {
         let state = ModelState::new(&model.cfg);
+        let max_ctx = DEFAULT_MAX_CTX.min(model.cfg.context_length);
         Self {
             model,
             tok,
@@ -69,6 +75,7 @@ impl<'a> Engine<'a> {
             opts,
             last_logits: Vec::new(),
             history: Vec::new(),
+            max_ctx,
         }
     }
 
@@ -86,6 +93,7 @@ impl<'a> Engine<'a> {
             opts,
             last_logits: Vec::new(),
             history: Vec::new(),
+            max_ctx,
         }
     }
 
@@ -150,43 +158,43 @@ impl<'a> Engine<'a> {
         self.prefill(&prompt_ids);
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
-        let mut generated_tokens = 0usize;
-        let mut decode_forward_steps = 0usize;
-        let mut generated_text = String::new();
+        let max_ctx = self.max_ctx;
         let mut decode_ms = 0.0f64;
-
-        for step_idx in 0..max_new {
-            let next_tok = sampler.sample(&self.last_logits, &self.history);
-            if stop.is_stop_token(next_tok) {
-                break;
-            }
-
-            let piece = self.tok.decode(&[next_tok]);
-            generated_text.push_str(&piece);
-            if stop.matches_stop_string(&generated_text) {
-                break;
-            }
-
-            on_token(next_tok, &piece);
-            generated_tokens += 1;
-            self.history.push(next_tok);
-
-            if step_idx + 1 < max_new {
+        let (model, state, opts, tok) = (self.model, &mut self.state, self.opts, self.tok);
+        let params = DecodeParams {
+            sampler,
+            stop,
+            max_tokens: max_new,
+            stop_check: StopCheck::BeforeEmit,
+            stop_text: StopText::Pieces,
+        };
+        let Ok(run) = generate(
+            params,
+            &mut self.last_logits,
+            &mut self.history,
+            |ids| tok.decode(ids),
+            |id, logits| {
+                if state.pos >= max_ctx {
+                    return Ok::<_, Infallible>(Forward::ContextFull);
+                }
                 let t_step = Instant::now();
-                self.last_logits =
-                    self.model
-                        .forward_token(next_tok, &mut self.state, true, self.opts, None);
+                *logits = model.forward_token(id, state, true, opts, None);
                 decode_ms += t_step.elapsed().as_secs_f64() * 1000.0;
-                decode_forward_steps += 1;
-            }
-        }
+                Ok(Forward::Done)
+            },
+            |id, piece| {
+                on_token(id, piece);
+                ControlFlow::Continue(())
+            },
+        );
 
         GenerateStats {
             prompt_tokens: prompt_ids.len(),
-            generated_tokens,
+            generated_tokens: run.ids.len(),
             prefill_ms,
             decode_ms,
-            decode_forward_steps,
+            decode_forward_steps: run.forwards,
+            finish: run.finish,
         }
     }
 }
@@ -199,6 +207,7 @@ pub struct AnyCpuEngine<'a> {
     pub opts: ForwardOpts,
     pub last_logits: Vec<f32>,
     pub history: Vec<u32>,
+    max_ctx: usize,
 }
 
 impl<'a> AnyCpuEngine<'a> {
@@ -209,6 +218,12 @@ impl<'a> AnyCpuEngine<'a> {
         max_ctx: usize,
     ) -> Self {
         let state = model.new_state_with_max_ctx(max_ctx);
+        // Llama and Qwen states clamp the request; Inkling's state has no limit of its own.
+        let max_ctx = match &state {
+            CpuState::Inkling2(_) => max_ctx,
+            CpuState::Llama(s) => s.max_ctx,
+            CpuState::Qwen35(s) => s.max_ctx,
+        };
         Self {
             model,
             tok,
@@ -216,7 +231,13 @@ impl<'a> AnyCpuEngine<'a> {
             opts,
             last_logits: Vec::new(),
             history: Vec::new(),
+            max_ctx,
         }
+    }
+
+    /// Tokens the sequence may hold; a prompt must not exceed it.
+    pub fn max_ctx(&self) -> usize {
+        self.max_ctx
     }
 
     pub fn reset(&mut self) {
@@ -260,43 +281,43 @@ impl<'a> AnyCpuEngine<'a> {
         self.prefill(prompt_ids);
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
-        let mut generated_tokens = 0usize;
-        let mut decode_forward_steps = 0usize;
-        let mut generated_text = String::new();
+        let max_ctx = self.max_ctx;
         let mut decode_ms = 0.0f64;
-
-        for step_idx in 0..max_new {
-            let next_tok = sampler.sample(&self.last_logits, &self.history);
-            if stop.is_stop_token(next_tok) {
-                break;
-            }
-
-            let piece = self.tok.decode(&[next_tok]);
-            generated_text.push_str(&piece);
-            if stop.matches_stop_string(&generated_text) {
-                break;
-            }
-
-            on_token(next_tok, &piece);
-            generated_tokens += 1;
-            self.history.push(next_tok);
-
-            if step_idx + 1 < max_new {
+        let (model, state, opts, tok) = (self.model, &mut self.state, self.opts, self.tok);
+        let params = DecodeParams {
+            sampler,
+            stop,
+            max_tokens: max_new,
+            stop_check: StopCheck::BeforeEmit,
+            stop_text: StopText::Pieces,
+        };
+        let Ok(run) = generate(
+            params,
+            &mut self.last_logits,
+            &mut self.history,
+            |ids| tok.decode(ids),
+            |id, logits| {
+                if state.pos() >= max_ctx {
+                    return Ok::<_, Infallible>(Forward::ContextFull);
+                }
                 let t_step = Instant::now();
-                self.last_logits =
-                    self.model
-                        .forward_token(next_tok, &mut self.state, true, self.opts, None);
+                *logits = model.forward_token(id, state, true, opts, None);
                 decode_ms += t_step.elapsed().as_secs_f64() * 1000.0;
-                decode_forward_steps += 1;
-            }
-        }
+                Ok(Forward::Done)
+            },
+            |id, piece| {
+                on_token(id, piece);
+                ControlFlow::Continue(())
+            },
+        );
 
         GenerateStats {
             prompt_tokens: prompt_ids.len(),
-            generated_tokens,
+            generated_tokens: run.ids.len(),
             prefill_ms,
             decode_ms,
-            decode_forward_steps,
+            decode_forward_steps: run.forwards,
+            finish: run.finish,
         }
     }
 }

@@ -1,10 +1,12 @@
 # silicon-infer
 
-A from-scratch Rust + Apple Metal GGUF inference engine built for **Apple Silicon** (developed and tuned on a **16 GB MacBook Air M2**), with zero C++/llama.cpp runtime dependencies.
+A from-scratch Rust inference engine for GGUF models on Apple Metal and Gemma 4 `.litertlm` bundles on the Apple Neural Engine, built for **Apple Silicon** (developed and tuned on a **16 GB MacBook Air M2**), with zero C++/llama.cpp runtime dependencies.
 
 It ships with a zero-copy `mmap` GGUF loader, **24 GGML quantization kernels** (CPU integer `vec_dot` + Metal SIMD-group / `simdgroup_half8x8` MMA), GPT-2 BPE & SentencePiece tokenizers, an interactive multi-turn REPL, a local OpenAI-compatible HTTP/SSE server, single-pass `--decide` scoring, and parity tooling against `llama.cpp`. It auto-detects architectures from GGUF metadata across **`inkling2_loop`**, **`qwen35`**, bidirectional **`mistral3`** decision models, and standard open Transformers (**Llama 2/3, Qwen 2/2.5/3, Mistral, SmolLM, Phi-3**).
 
-> For the deep-dive engineering notebook—how we debugged each architecture, hit exact parity against `llama.cpp`, and tuned Metal kernels across Inkling-2, Qwen3.8-27B, and Nemotron 3.5 Decision 8B—see [`LEARNINGS.md`](LEARNINGS.md).
+It also runs **Gemma 4 E2B** (text and images) straight from a `.litertlm` bundle: the decoder runs on the Neural Engine through Core AI, and our own TFLite interpreter runs the embedding, mask, RoPE and vision graphs on the CPU.
+
+> For the deep-dive engineering notebook—how we debugged each architecture, hit exact parity against `llama.cpp`, and tuned Metal kernels across Inkling-2, Qwen3.8-27B, Nemotron 3.5 Decision 8B, and Gemma 4 E2B—see [`LEARNINGS.md`](LEARNINGS.md).
 
 ---
 
@@ -15,6 +17,7 @@ It ships with a zero-copy `mmap` GGUF loader, **24 GGML quantization kernels** (
 | `Inkling-2-Mini` (`inkling2_loop`, 26.4B MoE) | `UD-IQ1_S` (7.23 GiB — `IQ1_S`/`Q2_0` experts, `Q6_K`/`Q8_0` attn, `BF16` sinks) | 48-visit looped-core MoE (8 of 128 experts), block depth-residual attention, NoPE short-convs + sinks, F16 ring/global KV, `<\|content_thinking\|>` reasoning |
 | `Qwen3.8-27B` (`qwen35`, 27B hybrid SSM) | `UD-IQ2_S` (7.8 GiB — `IQ1_M`/`IQ2_XXS`/`IQ3_S` dense, `Q4_K` LM head) | 64 layers (48 Gated DeltaNet SSM with fixed 144 MB state + 16 gated full-attention layers), partial NeoX/MRoPE, `<think>` reasoning |
 | `NVIDIA-Nemotron-3.5-Decision-8B` (`mistral3`, 8B) | `Q5_K_M` (6.06 GiB — `Q5_K`, `Q6_K`, `F32`) | bidirectional (`causal = false`) 34-layer Transformer, YaRN RoPE (16×, 131k ctx) + Q temp scaling, single-pass `--decide` readout at `<SPECIAL_100>` with `<SPECIAL_101>` state separator |
+| `Gemma 4 E2B` Skyfall (`.litertlm`, macOS 27+) | Core AI `.aimodel` decoder + TFLite front-end graphs | Neural Engine decode, 4,096-token context (544-slot local ring + global KV cache), image input, `<\|channel>thought` reasoning |
 | Standard Transformers (`llama`, `qwen2`, `qwen3`, `mistral`, `smollm`, `phi3`) | Any of 24 GGML quant formats (`F32`..`IQ1_S`, `NVFP4`) | Normal & NeoX RoPE, GQA, SwiGLU, Q/K/V biases, per-head Q/K RMSNorm, sliding window, tied embeddings, GPT-2 BPE & SentencePiece |
 
 ## Performance
@@ -32,6 +35,18 @@ Measured on one **16 GB Apple M2 MacBook Air** (100 GB/s unified memory, F16 KV 
 | CPU (8 threads, `--emu` integer `vec_dot`) | `~2.46 tok/s` | — | supported (`--backend cpu --decide`) |
 | parity vs. CPU / `llama.cpp` | **32/32 greedy**, `logits_cos = 1.000000` | **4/4 greedy**, `logits_cos = 1.000000` | **141/141 tok**, `logits_cos = 1.000000`, `~1e-6` prob vs `libllama` |
 
+### Gemma 4 E2B (`.litertlm`, Neural Engine)
+
+Same machine, with the `.aimodel` already cached:
+
+| | Gemma 4 E2B Skyfall |
+|---|---|
+| decode | **`~46 tok/s`** (`~21 ms/tok`; 100-token runs) |
+| prefill | `~2,800 tok/s` (3,000-token prompt) |
+| image encode (CPU) | `~2.6 s` |
+| peak memory | `0.52 GB` (short text run), `1.8–2.1 GB` with an image |
+| first load on a Mac | `~30–40 s` once, while Core AI compiles the decoder |
+
 > **First-commit warmup note:** On the very first GPU commit in a process, macOS wires the 16 KB pages of the zero-copy `mmap` buffer into GPU page tables (~6–10 s one-time cost). In `--repl` and `--serve` modes this is paid once at startup; every subsequent turn runs at full GPU speed.
 
 ---
@@ -41,6 +56,7 @@ Measured on one **16 GB Apple M2 MacBook Air** (100 GB/s unified memory, F16 KV 
 - **Rust** (stable toolchain, edition 2021)
 - **macOS on Apple Silicon** (M1/M2/M3/M4) for `--backend metal`
   - Works with Xcode Command Line Tools alone: `build.rs` tries AOT `xcrun metal` compilation first and falls back seamlessly to runtime `newLibraryWithSource` (~150 ms).
+  - `.litertlm` models also need macOS 27+ and a Swift toolchain with the Core AI SDK, because `build.rs` compiles `swift/`. Without it, GGUF models still work and `.litertlm` loading returns an error.
   - CPU execution (`--backend cpu`) builds and runs on any platform.
 - A supported GGUF model file (`inkling2_loop`, `llama`, `qwen2`, `qwen3`, `qwen35`, `mistral`, `mistral3`, `smollm`, or `phi3`).
 - Optional: a Gemma 4 E2B `.litertlm` bundle (Skyfall / Core AI 4k) on macOS 27+ for native Apple Neural Engine decode. Skyfall itself runs this file with LiteRT-LM (`--backend=npu --vision-backend=gpu --audio-backend=cpu`, 4096 tokens); `silicon-infer` loads the same container directly through Core AI + TFLite front-ends.
@@ -93,7 +109,7 @@ cargo run --release -- --repl
 # Optional flags: --hide-thinking, --effort 0.5, --ctx-size 8192, --system "You are helpful."
 ```
 
-REPL slash commands: `/clear` (reset KV cache), `/thinking` (toggle thinking display), `/effort <0.0..0.99>`, `/exit`.
+REPL slash commands: `/clear` (reset KV cache), `/thinking` (toggle thinking display), `/effort <f|level>`, `/exit`. If a reply stops at `--max-tokens` or the context limit, the REPL says so.
 
 #### OpenAI-compatible HTTP server (`--serve`)
 Starts a zero-dependency local server with SSE streaming, `reasoning_content` separation, and exact token-prefix KV cache reuse:
@@ -101,22 +117,6 @@ Starts a zero-dependency local server with SSE streaming, `reasoning_content` se
 ```bash
 cargo run --release -- --serve --host 127.0.0.1 --port 8080
 ```
-
-#### Gemma 4 E2B `.litertlm` (Core AI / ANE)
-Same Skyfall bundle, native path (no LiteRT-LM dylibs). First load specializes the decoder for this Mac (~30–40 s) and caches the `.aimodel` under `~/Library/Caches/silicon-infer/coreai/`.
-
-```bash
-cargo run --release -- -m /path/to/gemma-4-E2B-skyfall_coreai_4k.litertlm \
-  --chat --greedy --hide-thinking -p "What is the capital of France?"
-
-# Optional screenshot / UI grounding
-cargo run --release -- -m /path/to/gemma-4-E2B-skyfall_coreai_4k.litertlm \
-  --chat --image /path/to/screenshot.png -p "What is on the screen?"
-```
-
-`--repl` keeps the conversation (`/clear`, `/thinking`, `/exit`), and `--bench` splits each decode step into front-end, Core AI, and KV update time. `--check`, `--decide`, and `--profile` are GGUF-only.
-
-The vision encoder runs on the CPU (~3 s per image, ~2 GB peak). With `--serve`, `image_url` accepts a base64 `data:` URL, a `file://` URL, or a local path (one image per request); `http(s)` URLs are not fetched.
 
 Endpoints:
 - `GET /health`
@@ -135,6 +135,22 @@ curl http://127.0.0.1:8080/v1/chat/completions \
     "stream": false
   }'
 ```
+
+#### Gemma 4 E2B `.litertlm` (Core AI / ANE)
+Same Skyfall bundle, native path (no LiteRT-LM dylibs). First load specializes the decoder for this Mac (~30–40 s) and caches the `.aimodel` under `~/Library/Caches/silicon-infer/coreai/`.
+
+```bash
+cargo run --release -- -m /path/to/gemma-4-E2B-skyfall_coreai_4k.litertlm \
+  --chat --greedy --hide-thinking -p "What is the capital of France?"
+
+# Optional screenshot / UI grounding
+cargo run --release -- -m /path/to/gemma-4-E2B-skyfall_coreai_4k.litertlm \
+  --chat --image /path/to/screenshot.png -p "What is on the screen?"
+```
+
+`--repl` keeps the conversation (`/clear`, `/thinking`, `/exit`), and `--bench` splits each decode step into front-end, Core AI, and KV update time. `--check`, `--decide`, and `--profile` are GGUF-only.
+
+The vision encoder runs on the CPU (~3 s per image, ~2 GB peak). With `--serve`, `image_url` accepts a base64 `data:` URL, a `file://` URL, or a local path (one image per request); `http(s)` URLs are not fetched.
 
 #### Single-shot completion & chat
 
@@ -185,7 +201,7 @@ All options can be set via CLI flags, `SILICON_INFER_*` environment variables (l
 | CLI Flag | Environment Variable | JSON Key | Default | Description |
 |---|---|---|---|---|
 | `-c, --config <path>` | `SILICON_INFER_CONFIG` | — | auto-lookup | Explicit JSON config file |
-| `-m, --model <path>` | `SILICON_INFER_MODEL` | `model_path` | *(required)* | Path to GGUF model (`~/` supported) |
+| `-m, --model <path>` | `SILICON_INFER_MODEL` | `model_path` | *(required)* | Path to a GGUF or `.litertlm` model (`~/` supported) |
 | `--backend <cpu\|metal>` | `SILICON_INFER_BACKEND` | `backend` | `cpu` (`metal` for `--repl`/`--serve`) | Execution backend |
 | `--ctx-size <N>` | `SILICON_INFER_CTX_SIZE` | `ctx_size` | `4096` | Global KV cache context capacity |
 | `--peak-bw <GB/s>` | `SILICON_INFER_PEAK_BW_GBS` | `peak_bw_gbs` | `100.0` | Peak memory bandwidth for `--bench` % |
@@ -201,8 +217,9 @@ All options can be set via CLI flags, `SILICON_INFER_*` environment variables (l
 | `--rep-penalty <f>` | `SILICON_INFER_REP_PENALTY` | `rep_penalty` | `1.0` | Repetition penalty |
 | `--seed <u64>` | `SILICON_INFER_SEED` | `seed` | `42` | PRNG seed |
 | `--emu` | `SILICON_INFER_Q8_EMU` | `emu` | `false` | GGML `Q8_K`/`Q8_0`/`BF16` CPU emulation |
-| `--hide-thinking` | `SILICON_INFER_HIDE_THINKING` | `hide_thinking` | `false` | Hide thinking blocks in chat/REPL. GGUF models still generate them |
+| `--hide-thinking` | `SILICON_INFER_HIDE_THINKING` | `hide_thinking` | `false` | Hide thinking blocks in chat/REPL. GGUF models still generate them; on Gemma this also turns thinking off |
 | `--no-think` | — | — | off | Turn thinking off, if the chat template supports it (e.g. Qwen). Much faster for short answers |
+| `--image <path>` | — | — | none | Image for Gemma 4 `.litertlm` models |
 | `--raw-tags` | `SILICON_INFER_RAW_TAGS` | `raw_tags` | `false` | Print raw special chat tags |
 | `-r, --ref-dir <dir>` | `SILICON_INFER_REF_DIR` | `ref_dir` | `golden/ref` | Reference dump dir (`compare`/tests) |
 
@@ -224,14 +241,18 @@ Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 ├── build.rs                     # Concatenates kernels/*.metal; AOT xcrun metal w/ runtime fallback
 ├── silicon-infer.example.json   # Example runtime configuration file
 ├── LEARNINGS.md                 # Full engineering & optimization journal
+├── docs/state-machines.md       # Every state machine: states, transitions, invariants, tests
 ├── kernels/
 │   ├── dequant.metal            # 15 GGML decode dot/matvec kernels + embedding lookup
 │   ├── ops.metal                # RMSNorm, static/dynamic short-convs, AttnRes, F16 loop ctrl
 │   ├── moe.metal                # Zero-readback GPU decode router, fused gate+up, Q2_0 down
 │   ├── attention.metal          # Q/K/V/R prep, F16 ring/global KV append, online-softmax + sink
-│   └── prefill.metal            # simdgroup_half8x8 16×64 GEMM, zero-atomic bucketed MoE, causal attn
+│   └── prefill.metal            # simdgroup_half8x8 GEMM (64-row × 32-token tiles), zero-atomic bucketed MoE, causal attn
 ├── src/
 │   ├── main.rs                  # CLI, REPL, --check, --bench, --profile
+│   ├── mode.rs / repl.rs        # CLI mode resolution; REPL input and conversation state
+│   ├── stream.rs                # Splits a reply into reasoning and answer from its tags
+│   ├── generation.rs            # The decode loop shared by every backend, and FinishReason
 │   ├── server.rs                # Zero-dep OpenAI-compatible HTTP/SSE server + prefix KV reuse
 │   ├── config.rs                # Inkling2Config (GGUF) + RuntimeConfig (CLI/env/JSON)
 │   ├── gguf.rs / mmap.rs        # Fast BufReader::seek_relative GGUF parser + zero-copy mmap
@@ -242,14 +263,17 @@ Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 │   ├── model/                   # CPU reference forward pass, loop controllers, Ring/Grow KV store
 │   ├── ops/                     # CPU attention, MoE, short-conv, RMSNorm
 │   ├── quant/                   # 15 GGML formats: dequantizers, Q8_K/Q8_0 act quant, integer vec_dot
+│   ├── litertlm/                # .litertlm container, TFLite interpreter, vision, Core AI FFI, Gemma 4 engine
 │   ├── metal/                   # MTLDevice/pipelines, zero-copy NoCopy buffers, 1-cmd-buffer graph
 │   └── bin/compare.rs           # Automated tensor/logits diff harness vs llama.cpp dumps
+├── swift/                       # Core AI bridge (Neural Engine) and image loading
 ├── scripts/
+│   ├── litert_vision_parity.py  # Compares our vision encoder with Google's LiteRT
 │   ├── dump_ref.sh              # Builds & runs tools/dump_ref.c against Homebrew libllama
 │   └── generate_oracle.py       # Generates Python gguf.quants dequantization golden vectors
 ├── tools/dump_ref.c             # CPU-only libllama intermediate tensor & logits dumper
 ├── tests/                       # Quant oracle unit tests + 32-token greedy parity tests
-└── examples/                    # ggml_oracle, op_oracle, moe_isolate, tensor_types
+└── examples/                    # ggml_oracle, op_oracle, moe_isolate, tensor_types, matvec_bench, litertlm_vision_dump
 ```
 
 ---
@@ -263,6 +287,10 @@ cargo test --all-targets
 # Run full 32-token greedy parity tests against llama.cpp reference dumps
 # (generate dumps first with: ./scripts/dump_ref.sh -m $SILICON_INFER_MODEL --greedy 32)
 cargo test --release --test decode_parity -- --ignored --nocapture
+
+# Include the Gemma 4 tests that need the real bundle
+SILICON_INFER_LITERTLM_MODEL=/path/to/gemma-4-E2B-skyfall_coreai_4k.litertlm \
+  cargo test --release --test litertlm
 
 # Diff every layer & logit against llama.cpp CPU
 cargo run --release --bin compare -- --emu both
@@ -284,14 +312,17 @@ cargo run --release --example tensor_types -- /path/to/model.gguf
   - `qwen35` (Qwen 3.5 hybrid — Gated DeltaNet layers plus gated full attention, partial NeoX RoPE)
   - `mistral`, `mistral3` (including bidirectional `causal = false`, YaRN RoPE, Q temperature scaling, and NVIDIA Nemotron `--decide`), `smollm`, `phi3`
 
+**Supported `.litertlm` model (Core AI, macOS 27+):**
+- **Gemma 4 E2B Skyfall**: `--chat`, `--repl`, `--serve`, `--bench` and image input. Audio and multi-token prediction are not supported.
+
 **Supported GGML quantization formats (24 formats on both CPU & Metal decode + batched GEMM prefill):**
 `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_0`, `NVFP4`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`.
 
 **Supported tokenizers & chat formats:**
 - GPT-2 byte-level BPE (`tokenizer.ggml.model == "gpt2"`) and SentencePiece (`"llama"` with `▁` space prefix & `<0xXX>` byte fallback)
 - Arbitrary HuggingFace Jinja2 `tokenizer.chat_template` via MiniJinja (`bos_token`, `eos_token`, `add_generation_prompt`, `reasoning_effort`), plus clean fallback for base models without a chat template
-- Reasoning tag routing in CLI & OpenAI SSE (`<|content_thinking|>` / `<|content_text|>` and `<think>` / `</think>`)
+- Reasoning tag routing in CLI & OpenAI SSE (`<|content_thinking|>` / `<|content_text|>`, `<think>` / `</think>`, and Gemma's `<|channel>thought` / `<channel|>`)
 
 **Not yet supported (clear error on load):**
 - Standard MoE architectures (`qwen3moe`, `mixtral`, `deepseek2`)
-- Non-SwiGLU / hybrid architectures (`gemma2` / `gemma3`, `mamba`, `rwkv`, vision/multimodal encoders)
+- Non-SwiGLU / hybrid architectures (`gemma2` / `gemma3`, `mamba`, `rwkv`), and vision encoders in GGUF files
