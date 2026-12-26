@@ -11,11 +11,103 @@ pub enum TokenizerKind {
     SentencePiece,
 }
 
+/// How BPE cuts text into the chunks that merges stay inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreTokenizer {
+    /// Before every space. An approximation used for every model without its own rule here.
+    Spaces,
+    /// `tokenizer.ggml.pre == "qwen35"`.
+    Qwen35,
+    /// `"inkling2"`: the same rule, except that up to three digits stay together.
+    Inkling2,
+}
+
+/// `\p{L}` or `\p{M}`: the standard library's `Alphabetic` misses the common combining accents.
+fn is_letter(c: char) -> bool {
+    (c.is_alphabetic() && !c.is_numeric())
+        || matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}')
+}
+
+/// The end of the chunk starting at `i`, trying the alternatives of Qwen 3.5's pattern in order
+/// (`digits` is how many numbers one chunk may hold):
+/// contractions, `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+`, `\p{N}`, ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`,
+/// `\s*[\r\n]+`, `\s+(?!\S)`, `\s+`.
+fn qwen35_chunk_end(chars: &[char], i: usize, digits: usize) -> usize {
+    let run = |from: usize, keep: fn(char) -> bool| {
+        from + chars[from..].iter().take_while(|&&c| keep(c)).count()
+    };
+    let is_other = |c: char| !c.is_whitespace() && !is_letter(c) && !c.is_numeric();
+    let is_newline = |c: char| c == '\r' || c == '\n';
+    let c = chars[i];
+    let next = chars.get(i + 1).copied();
+
+    if c == '\'' {
+        let tail: String = chars[i + 1..].iter().take(2).map(char::to_ascii_lowercase).collect();
+        if let Some(t) = ["s", "t", "re", "ve", "m", "ll", "d"].iter().find(|t| tail.starts_with(*t)) {
+            return i + 1 + t.len();
+        }
+    }
+    if is_letter(c) {
+        return run(i, is_letter);
+    }
+    if !is_newline(c) && !c.is_numeric() && next.is_some_and(is_letter) {
+        return run(i + 1, is_letter);
+    }
+    if c.is_numeric() {
+        return i + chars[i..].iter().take(digits).take_while(|c| c.is_numeric()).count();
+    }
+    let symbols = i + usize::from(c == ' ');
+    if chars.get(symbols).copied().is_some_and(is_other) {
+        return run(run(symbols, is_other), is_newline);
+    }
+    // Only whitespace is left.
+    let end = run(i, char::is_whitespace);
+    if let Some(last) = chars[i..end].iter().rposition(|&c| is_newline(c)) {
+        return i + last + 1;
+    }
+    // Leave the last space to the word that follows.
+    if end < chars.len() && end - i > 1 {
+        end - 1
+    } else {
+        end
+    }
+}
+
+fn split_chunks(pre: PreTokenizer, text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    match pre {
+        PreTokenizer::Spaces => {
+            let mut cur = String::new();
+            for ch in text.chars() {
+                if ch == ' ' && !cur.is_empty() {
+                    chunks.push(std::mem::take(&mut cur));
+                }
+                cur.push(ch);
+            }
+            if !cur.is_empty() {
+                chunks.push(cur);
+            }
+        }
+        PreTokenizer::Qwen35 | PreTokenizer::Inkling2 => {
+            let digits = if pre == PreTokenizer::Inkling2 { 3 } else { 1 };
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let end = qwen35_chunk_end(&chars, i, digits);
+                chunks.push(chars[i..end].iter().collect());
+                i = end;
+            }
+        }
+    }
+    chunks
+}
+
 /// GGUF-native tokenizer supporting both GPT-2 byte-level BPE (Inkling-2, Llama 3, Qwen 2/2.5/3,
 /// SmolLM) and SentencePiece (Llama 2, Mistral, Gemma, Phi-3), with longest-match special-token
 /// splitting so chat control markers always encode as single atomic token IDs.
 pub struct Tokenizer {
     pub kind: TokenizerKind,
+    pub pre: PreTokenizer,
     pub id_to_token: Vec<String>,
     pub token_to_id: HashMap<String, u32>,
     pub scores: Vec<f32>,
@@ -151,8 +243,15 @@ impl Tokenizer {
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
 
+        let pre = match gguf.metadata.get("tokenizer.ggml.pre").and_then(|v| v.as_str()) {
+            Some("qwen35") => PreTokenizer::Qwen35,
+            Some("inkling2") => PreTokenizer::Inkling2,
+            _ => PreTokenizer::Spaces,
+        };
+
         Ok(Self {
             kind,
+            pre,
             id_to_token,
             token_to_id,
             scores,
@@ -204,6 +303,7 @@ impl Tokenizer {
         let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
         Ok(Self {
             kind: TokenizerKind::SentencePiece,
+            pre: PreTokenizer::Spaces,
             id_to_token,
             token_to_id,
             scores,
@@ -308,19 +408,7 @@ impl Tokenizer {
         if text.is_empty() {
             return Vec::new();
         }
-        let mut chunks: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for ch in text.chars() {
-            if ch == ' ' && !cur.is_empty() {
-                chunks.push(std::mem::take(&mut cur));
-                cur.push(' ');
-            } else {
-                cur.push(ch);
-            }
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
+        let chunks = split_chunks(self.pre, text);
 
         let mut ids = Vec::new();
         for chunk in chunks {
@@ -515,5 +603,35 @@ mod tests {
         tok.add_dummy_prefix = false;
         assert_eq!(tok.encode("a"), vec![2]);
         assert_eq!(tok.encode(" a"), vec![3]);
+    }
+
+    #[test]
+    fn qwen35_keeps_a_run_of_spaces_together() {
+        // "\u{120}" is a space and "\u{10a}" a newline in the byte-level alphabet.
+        let vocab = ["\u{10a}", "\u{120}", "x", "\u{120}x", "\u{120}\u{120}", "\u{120}\u{120}\u{120}"];
+        let pieces: Vec<SpPiece> = vocab
+            .iter()
+            .map(|p| SpPiece { piece: p.to_string(), score: 0.0, typ: 1 })
+            .collect();
+        let mut tok = Tokenizer::from_sentencepiece(&pieces, 0, 0).unwrap();
+        tok.kind = TokenizerKind::Bpe;
+        tok.pre = PreTokenizer::Qwen35;
+        tok.merge_ranks.insert(("\u{120}".into(), "\u{120}".into()), 0);
+        tok.merge_ranks.insert(("\u{120}\u{120}".into(), "\u{120}".into()), 1);
+        tok.merge_ranks.insert(("\u{120}".into(), "x".into()), 2);
+        // An indent of four: three spaces as one token, the last space joins the word.
+        assert_eq!(tok.encode("\n    x"), [0, 5, 3]);
+    }
+
+    #[test]
+    fn qwen35_chunks() {
+        let chunks = |text| split_chunks(PreTokenizer::Qwen35, text);
+        assert_eq!(chunks("it's  12 (&mut x);\n\n    y  "), [
+            "it", "'s", " ", " ", "1", "2", " (&", "mut", " x", ");\n\n", "   ", " y", "  "
+        ]);
+        assert_eq!(chunks("a \n \n  b\t\tc\r\n"), ["a", " \n \n", " ", " b", "\t", "\tc", "\r\n"]);
+        assert_eq!(split_chunks(PreTokenizer::Inkling2, "12345 6"), ["123", "45", " ", "6"]);
+        // A combining accent stays with its letter.
+        assert_eq!(chunks(" e\u{301}t"), [" e\u{301}t"]);
     }
 }

@@ -1029,6 +1029,136 @@ DEFINE_GEMM_SM_KERNEL(gemm_iq1_s,    dequant16_iq1_s)
 DEFINE_GEMM_SM_KERNEL(gemm_iq1_m,    dequant16_iq1_m)
 DEFINE_GEMM_SM_KERNEL(gemm_iq3_s,    dequant16_iq3_s)
 
+// ----------------------------------------------------------------------------
+// Small-batch GEMM for speculative verification (`t_len <= 8`). One threadgroup =
+// 4 simdgroups = a 128 (output rows) x 8 (tokens) tile of Y; each simdgroup owns
+// 32 rows x 8 tokens in 4 accumulators, so none idle. Each thread unpacks 32
+// weights of one row per K step.
+//   sh_W[k8][row8] = [k][row], 16 rows groups per k8
+//   sh_X[k8]       = [token][k]
+// Buffers and GemmParams match `gemm_*`.
+// Grid: (ceil(n_out / 128), ceil(t_len / 8), 1), TG: (128, 1, 1).
+// ----------------------------------------------------------------------------
+#define DEFINE_GEMM_T8_KERNEL(NAME, DEQUANT16) \
+kernel void NAME( \
+    device const uchar*   w     [[buffer(0)]], \
+    device const float*   x     [[buffer(1)]], \
+    device float*         y     [[buffer(2)]], \
+    device const IqGrids& grids [[buffer(3)]], \
+    constant GemmParams&  p     [[buffer(4)]], \
+    uint2 tg_id                 [[threadgroup_position_in_grid]], \
+    uint tid                    [[thread_index_in_threadgroup]], \
+    uint simd_id                [[simdgroup_index_in_threadgroup]] \
+) { \
+    /* 4096 half of weights, then 256 half of inputs. */ \
+    threadgroup float shmem[2176]; \
+    threadgroup half* sh_W = (threadgroup half*)shmem; \
+    threadgroup half* sh_X = sh_W + 4096; \
+    uint r_base = tg_id.x * 128u; \
+    uint t_base = tg_id.y * 8u; \
+    uint g_row = min(r_base + tid, p.n_out - 1u); \
+    device const uchar* w_row = w + uint64_t(g_row) * uint64_t(p.row_bytes); \
+    threadgroup half* w_dst = sh_W + (tid >> 3) * 64u + (tid & 7u); \
+    /* Input roles: threads 0..31 each stage 8 inputs of one token. */ \
+    uint xt = tid >> 2; \
+    uint xq = tid & 3u; \
+    bool x_role = tid < 32u; \
+    device const float* x_row = x + min(t_base + (xt & 7u), p.t_len - 1u) * p.n_in + xq * 8u; \
+    threadgroup half* x_dst = sh_X + xq * 64u + (xt & 7u) * 8u; \
+    simdgroup_float8x8 acc[4]; \
+    for (uint i = 0u; i < 4u; ++i) { \
+        acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    } \
+    for (uint k0 = 0u; k0 < p.n_in; k0 += 32u) { \
+        half4x4 w0 = DEQUANT16(w_row, k0, grids); \
+        half4x4 w1 = DEQUANT16(w_row, k0 + 16u, grids); \
+        float4 xa = float4(0.0f); \
+        float4 xb = float4(0.0f); \
+        if (x_role) { \
+            xa = *(device const float4*)(x_row + k0); \
+            xb = *(device const float4*)(x_row + k0 + 4u); \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint i = 0u; i < 4u; ++i) { \
+            /* Column i holds 4 consecutive k; k8 block = half of the K step, then i / 2. */ \
+            threadgroup half* d0 = w_dst + (i >> 1) * 1024u + (i & 1u) * 32u; \
+            threadgroup half* d1 = d0 + 2048u; \
+            for (uint j = 0u; j < 4u; ++j) { \
+                d0[j * 8u] = w0[i][j]; \
+                d1[j * 8u] = w1[i][j]; \
+            } \
+        } \
+        if (x_role) { \
+            *(threadgroup half4*)x_dst = half4(xa); \
+            *(threadgroup half4*)(x_dst + 4) = half4(xb); \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        threadgroup const half* lw = sh_W + simd_id * 256u; \
+        threadgroup const half* lx = sh_X; \
+        for (uint ks = 0u; ks < 4u; ++ks) { \
+            simdgroup_half8x8 mw[4]; \
+            simdgroup_half8x8 mx; \
+            simdgroup_barrier(mem_flags::mem_none); \
+            for (uint i = 0u; i < 4u; ++i) { \
+                simdgroup_load(mw[i], lw + i * 64u, 8u); \
+            } \
+            simdgroup_barrier(mem_flags::mem_none); \
+            simdgroup_load(mx, lx, 8u); \
+            simdgroup_barrier(mem_flags::mem_none); \
+            for (uint i = 0u; i < 4u; ++i) { \
+                simdgroup_multiply_accumulate(acc[i], mx, mw[i], acc[i]); \
+            } \
+            lw += 1024; \
+            lx += 64; \
+        } \
+    } \
+    if (r_base + 128u <= p.n_out && t_base + 8u <= p.t_len) { \
+        device float* c = y + t_base * p.n_out + r_base + simd_id * 32u; \
+        for (uint i = 0u; i < 4u; ++i) { \
+            simdgroup_store(acc[i], c + i * 8u, p.n_out); \
+        } \
+    } else { \
+        /* Edge tile: stage all 8 x 128 outputs, then copy only the in-range ones. */ \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint i = 0u; i < 4u; ++i) { \
+            simdgroup_store(acc[i], shmem + simd_id * 32u + i * 8u, 128u); \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint idx = tid; idx < 1024u; idx += 128u) { \
+            uint t = t_base + (idx >> 7); \
+            uint r = r_base + (idx & 127u); \
+            if (t < p.t_len && r < p.n_out) { \
+                y[t * p.n_out + r] = shmem[idx]; \
+            } \
+        } \
+    } \
+}
+
+DEFINE_GEMM_T8_KERNEL(gemm_t8_f32, dequant16_f32)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_f16, dequant16_f16)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_bf16, dequant16_bf16)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q4_0, dequant16_q4_0)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q4_1, dequant16_q4_1)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q5_0, dequant16_q5_0)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q5_1, dequant16_q5_1)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q8_0, dequant16_q8_0)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q2_0, dequant16_q2_0)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_nvfp4, dequant16_nvfp4)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q2_k, dequant16_q2_k)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q3_k, dequant16_q3_k)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q4_k, dequant16_q4_k)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q5_k, dequant16_q5_k)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_q6_k, dequant16_q6_k)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq4_nl, dequant16_iq4_nl)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq4_xs, dequant16_iq4_xs)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq3_xxs, dequant16_iq3_xxs)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq2_xxs, dequant16_iq2_xxs)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq2_xs, dequant16_iq2_xs)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq2_s, dequant16_iq2_s)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq1_s, dequant16_iq1_s)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq1_m, dequant16_iq1_m)
+DEFINE_GEMM_T8_KERNEL(gemm_t8_iq3_s, dequant16_iq3_s)
+
 
 
 // ============================================================================
@@ -2376,3 +2506,86 @@ kernel void prefill_attention_f32(
     out_val *= 1.0f / (1.0f + exp(-g));
     out_heads[out_idx] = out_val;
 }
+
+// ============================================================================
+// Multi-vector matvec (prototype: IQ2_XXS). Small batches, as in speculative
+// verification: each weight is unpacked once and reused for NT token vectors.
+// Same layout as the decode `matvec` kernels: one simdgroup covers 4 rows, lane
+// = (ib32, block phase). Tokens past t_len repeat the last one; never stored.
+// Grid: (ceil(n_out / 16), ceil(t_len / NT), 1), TG: (128, 1, 1).
+// Buffers and GemmParams match the `gemm_*` kernels.
+// ============================================================================
+#define DEFINE_MULTIVEC_IQ2_XXS(NAME, NT) \
+kernel void NAME( \
+    device const uchar*   w     [[buffer(0)]], \
+    device const float*   x     [[buffer(1)]], \
+    device float*         y     [[buffer(2)]], \
+    device const IqGrids& grids [[buffer(3)]], \
+    constant GemmParams&  p     [[buffer(4)]], \
+    uint2 tg_id                 [[threadgroup_position_in_grid]], \
+    uint simd_id                [[simdgroup_index_in_threadgroup]], \
+    uint lane                   [[thread_index_in_simdgroup]] \
+) { \
+    uint row0 = (tg_id.x * 4u + simd_id) * 4u; \
+    if (row0 >= p.n_out) return; \
+    uint t0 = tg_id.y * NT; \
+    uint nb = p.n_in >> 8; \
+    uint ib32 = lane & 7u; \
+    /* acc[t][r]: token t0 + t, row row0 + r. */ \
+    float4 acc[NT]; \
+    _Pragma("unroll") \
+    for (uint t = 0u; t < NT; ++t) { \
+        acc[t] = float4(0.0f); \
+    } \
+    for (uint b = (lane >> 3); b < nb; b += 4u) { \
+        uint xb = (b << 8) + (ib32 << 5); \
+        /* This lane's 32 inputs of every token, read once for all 4 rows. */ \
+        half4 xh[8 * NT]; \
+        _Pragma("unroll") \
+        for (uint t = 0u; t < NT; ++t) { \
+            device const float4* xv = (device const float4*)(x + min(t0 + t, p.t_len - 1u) * p.n_in + xb); \
+            _Pragma("unroll") \
+            for (uint k = 0u; k < 8u; ++k) { \
+                xh[t * 8u + k] = half4(xv[k]); \
+            } \
+        } \
+        _Pragma("unroll") \
+        for (uint r = 0u; r < 4u; ++r) { \
+            uint row = min(row0 + r, p.n_out - 1u); \
+            device const uchar* blk = w + uint64_t(row) * uint64_t(p.row_bytes) + b * 66u; \
+            device const uchar* qs = blk + 2u + ib32 * 8u; \
+            uint32_t q4  = load_u32_2aligned(qs); \
+            uint32_t aux = load_u32_2aligned(qs + 4u); \
+            float db = load_f16_aligned(blk) * (0.5f + float(aux >> 28)) * 0.25f; \
+            half4 wv[8]; \
+            _Pragma("unroll") \
+            for (uint j = 0u; j < 4u; ++j) { \
+                uint64_t g = grids.iq2xxs_grid[(q4 >> (8u * j)) & 0xffu]; \
+                unpack_grid8_signed_h(uint32_t(g), uint32_t(g >> 32), \
+                    ksign_7to8((aux >> (7u * j)) & 127u), wv[2u * j], wv[2u * j + 1u]); \
+            } \
+            _Pragma("unroll") \
+            for (uint t = 0u; t < NT; ++t) { \
+                half s = 0.0h; \
+                _Pragma("unroll") \
+                for (uint k = 0u; k < 8u; ++k) { \
+                    s += dot(wv[k], xh[t * 8u + k]); \
+                } \
+                acc[t][r] += db * float(s); \
+            } \
+        } \
+    } \
+    _Pragma("unroll") \
+    for (uint i = 0u; i < 4u * NT; ++i) { \
+        float total = simd_sum(acc[i % NT][i / NT]); \
+        uint r = row0 + i / NT; \
+        uint t = t0 + i % NT; \
+        if (lane == 0u && r < p.n_out && t < p.t_len) { \
+            y[t * p.n_out + r] = total; \
+        } \
+    } \
+}
+
+DEFINE_MULTIVEC_IQ2_XXS(multivec2_iq2_xxs, 2u)
+DEFINE_MULTIVEC_IQ2_XXS(multivec4_iq2_xxs, 4u)
+DEFINE_MULTIVEC_IQ2_XXS(multivec8_iq2_xxs, 8u)

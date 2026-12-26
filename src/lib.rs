@@ -22,5 +22,6 @@ pub mod repl;
 pub mod sampler;
 #[cfg(target_os = "macos")]
 pub mod server;
+pub mod speculative;
 pub mod stream;
 pub mod tokenizer;

@@ -10,12 +10,14 @@
 //! - `llama`: Standard RoPE + GQA + SwiGLU Transformer forward pass (`MetalLlamaModel`).
 //! - Unified dispatch (`AnyMetalModel`, `AnyMetalState`) auto-selected from `ModelConfig`.
 
+pub mod attention;
 pub mod buffers;
 pub mod device;
 pub mod graph;
 pub mod llama;
 pub mod qwen35;
 pub mod session;
+pub mod spec;
 
 use std::io;
 
@@ -23,8 +25,9 @@ pub use buffers::MetalState;
 pub use device::MetalDevice;
 pub use graph::MetalModel;
 pub use llama::{MetalLlamaModel, MetalLlamaState};
-pub use qwen35::{MetalQwen35Model, MetalQwen35State};
-pub use session::{CachePlan, MetalSession};
+pub use qwen35::{MetalQwen35Model, MetalQwen35State, Qwen35Journal};
+pub use spec::{DraftFiles, MetalSpecModel, SpecOptions, SpecSession};
+pub use session::{CachePlan, MetalSession, Session};
 
 use crate::gguf::GgufFile;
 use crate::mmap::MmapFile;
@@ -36,6 +39,10 @@ pub enum AnyMetalModel<'a> {
     Llama(MetalLlamaModel<'a>),
     Qwen35(MetalQwen35Model<'a>),
 }
+
+/// Tokens after a prompt's snapshot: enough for the `<|im_start|>assistant\n<think>\n` that the
+/// next render of the same conversation may write differently.
+pub const SNAPSHOT_TAIL: usize = 8;
 
 /// Architecture-agnostic Metal GPU KV/recurrent state.
 pub enum AnyMetalState {
@@ -58,6 +65,21 @@ impl AnyMetalState {
             Self::Inkling2(s) => s.max_ctx,
             Self::Llama(s) => s.max_ctx,
             Self::Qwen35(s) => s.max_ctx,
+        }
+    }
+
+    /// Positions `rewind` can go back to. Only Qwen 3.5 keeps any.
+    pub fn snapshot_positions(&self) -> Vec<usize> {
+        match self {
+            Self::Qwen35(s) => s.snapshot_positions().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn rewind(&mut self, pos: usize) -> bool {
+        match self {
+            Self::Qwen35(s) => s.rewind(pos),
+            _ => false,
         }
     }
 
@@ -135,6 +157,31 @@ impl<'a> AnyMetalModel<'a> {
                 m.new_state_with_max_ctx(max_ctx)?,
             )),
         }
+    }
+
+    /// `prefill` that leaves a snapshot `SNAPSHOT_TAIL` tokens before the end, so that a later
+    /// prompt which differs only in how this one closes can go back to it.
+    pub fn prefill_with_snapshot(
+        &self,
+        tokens: &[u32],
+        state: &mut AnyMetalState,
+    ) -> (Vec<f32>, MetalTokenStats) {
+        if !matches!(self, Self::Qwen35(_)) || tokens.len() <= SNAPSHOT_TAIL {
+            return self.prefill(tokens, state);
+        }
+        let (head, tail) = tokens.split_at(tokens.len() - SNAPSHOT_TAIL);
+        let (_, first) = self.prefill(head, state);
+        if let (Self::Qwen35(m), AnyMetalState::Qwen35(s)) = (self, &mut *state) {
+            // Out of memory only costs the shortcut.
+            if let Err(e) = m.snapshot(s) {
+                eprintln!("warning: no rewind snapshot: {e}");
+            }
+        }
+        let (logits, mut stats) = self.prefill(tail, state);
+        stats.wall_ms += first.wall_ms;
+        stats.gpu_ms += first.gpu_ms;
+        stats.bytes_read += first.bytes_read;
+        (logits, stats)
     }
 
     pub fn prefill(

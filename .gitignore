@@ -7,3 +7,6 @@ inkling.json
 golden/*.bin
 golden/ref/
 tools/dump_ref
+substack/
+*.log
+*.txt

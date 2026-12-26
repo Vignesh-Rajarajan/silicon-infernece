@@ -1,0 +1,20 @@
+{
+ "HumanEval/98|0": true,
+ "HumanEval/98|1": true,
+ "HumanEval/98|2": true,
+ "HumanEval/98|4": true,
+ "HumanEval/98|6": true,
+ "HumanEval/98|8": true,
+ "HumanEval/107|0": true,
+ "HumanEval/107|1": true,
+ "HumanEval/107|2": true,
+ "HumanEval/107|4": true,
+ "HumanEval/107|6": true,
+ "HumanEval/107|8": true,
+ "HumanEval/10|0": true,
+ "HumanEval/10|1": true,
+ "HumanEval/10|2": true,
+ "HumanEval/10|4": true,
+ "HumanEval/10|6": true,
+ "HumanEval/10|8": true
+}

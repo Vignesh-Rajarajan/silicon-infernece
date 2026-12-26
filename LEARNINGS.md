@@ -828,6 +828,124 @@ Flags that lose to another mode (`--bench` with `--serve`) used to vanish silent
 
 ---
 
+## Stage 15: Cold-Start Warm-Up and the Qwen Prefill Profile
+
+All on the M2 Air, on battery, one run each.
+
+### Warm-up (`MetalSession::warm_up`, called by `--serve` and `--repl`)
+The first pass over `mmap`ped weights pays for making them resident. A 2-token throwaway prefill at load moves that cost out of the first request.
+
+| Server request wall time | 27B before | 27B after | Inkling before | Inkling after |
+|---|---:|---:|---:|---:|
+| first | 10.50 s | 2.28 s | 7.80 s | 0.59 s |
+| second | 2.29 s | 2.28 s | 0.57 s | 0.58 s |
+| after 120 s idle | 3.80 s | 2.43 s | 1.33 s | 1.40 s |
+
+Startup now takes 8.5 s (27B) and 7.7 s (Inkling). The after-idle cost varies between runs and warm-up does not address it.
+
+**Miss: `MTLResidencySet`.** Added the weights buffer to a set, `commit` + `requestResidency`, no keep-alive. After 120 s idle: Inkling 1.59 s, 27B 3.35 s, no better than without. Reverted. `llama.cpp` also re-requests residency on a timer; not tried (power cost on a laptop).
+
+### Prefill profile (`--profile`, 64-token chunk after a 1,961-token prompt)
+
+| Stage, GPU ms | 27B | 0.8B |
+|---|---:|---:|
+| DeltaNet input projections | 337 | 12.2 |
+| DeltaNet recurrence | 46 | 6.9 |
+| DeltaNet output | 124 | 3.2 |
+| full-attention projections | 94 | 2.7 |
+| **full attention** | **640 (24%)** | **86 (65%)** |
+| full-attention output | 41 | 1.1 |
+| FFN gate + up | 882 | 12.5 |
+| FFN down | 460 | 7.3 |
+| norms, SwiGLU | 19 | 1.2 |
+| total | 2642 (24 tok/s) | 133 (480 tok/s) |
+
+- 27B: weight multiplies are 73% even with ~2,000 tokens of history. Attention's share grows with position.
+- 0.8B: attention dominates, so a tiled attention kernel helps its long prompts as well as decode.
+- 505-token prompt on the 27B: ours 29.7 tok/s (GPU), `llama-bench -p 512` 37.8 tok/s.
+
+**Try: 64-token tile (`gemm_w64_iq2_xxs`, `matvec_bench gemm IQ2_XXS`).** `gemm_*` covers 32 tokens per threadgroup, so a 64-token chunk unpacks each weight twice; a 64 x 64 tile unpacks once. Output matched `gemm_iq2_xxs` exactly, including edge tiles.
+
+| GPU ms at T=8 / 18 / 32 / 64 | 5120x17408 | 17408x5120 |
+|---|---|---|
+| `gemm_*` | 2.5 / 3.5 / 3.6 / 7.0 | 2.7 / 3.7 / 3.8 / 7.2 |
+| `gemm_w64` | 4.1 / 4.1 / 4.1 / 6.1 | 4.4 / 4.4 / 4.3 / 6.4 |
+
+About 12% faster at a full chunk, slower below it. Never used by the model, and removed again (with its benchmark row) so that model loads do not compile it. (An earlier note here said weights were unpacked 4 times per chunk; it is 2.)
+
+## Stage 16: FlashAttention-Style Attention Kernels (`kernels/attention.metal`, `src/metal/attention.rs`)
+
+**Cause.** One threadgroup per head walked the history one position per SIMD group (Inkling also had two barriers per position), so long-context attention moved 2-4 GB/s.
+
+**Decode (`fa_gqa_block_f32` / `fa_ring_block_f32` + merge).** Splits of the history, blocks of 128 keys: thread = key for the score, one softmax per block, thread = output dimension for `P V`.
+
+**Chunks (`fa_gqa_tiled_128/256`).** One threadgroup = head x 8 queries. Each SIMD group adds a quarter of head_dim into `Q K^T` and owns a quarter of the output. A query's accumulator is rescaled only when its maximum rises by more than 20.
+
+**Inkling prefill** reuses the block kernel, one unit per (query, head).
+
+| Attention GPU ms, synthetic, 2,048 keys | Old | New |
+|---|---:|---:|
+| decode 27B 24/4/256 | 2.25 | 0.57 |
+| decode 0.8B 8/2/256 | 1.96 | 0.23 |
+| decode Inkling 24/8/128 | 1.80 | 0.34 |
+| 64 queries, 27B | 44.5 | 12.4 |
+| 64 queries, 0.8B | 15.9 | 4.8 |
+| 64 queries, Inkling | 25.9 | 17.3 |
+
+| Real model, ~2,000-token prompt | Decode ms/token | Prefill tok/s |
+|---|---|---|
+| 0.8B | 25.3 -> 13.1 | 686 -> 1052 |
+| Inkling | 118 -> 82 | 29.9 -> 32.1 (within run-to-run noise, 26-33) |
+| 27B | 37.7 -> 9.4 (attention only, `--profile`) | about unchanged; runs too noisy to say |
+
+27B whole-token timings ranged from 226 to 396 ms on the same day, on both builds, so compare only alternating runs.
+
+**Bug caught by the CPU-reference test.** A thread could write the next block's scores into `tg_s` while others still summed the previous block's weights. Only visible with more than one block per split (over 8,192 keys). Fixed with a barrier at the top of the block loop.
+
+**Gates.** Decode: at least 3x at 2,048 keys for all three shapes (met: 4.0x, 8.6x, 5.4x), and no more than 5% slower at 16 and 128 keys (0.8B at 16 keys was 0.90x, about 2 us, accepted). Chunks: at least 2x for 64 queries (met: 3.3-3.6x) and no slower at 2-8 queries (2 queries: 1.2x on the 27B, 2.1x on the 0.8B).
+
+**Tests.** `tests/llama_parity.rs` checks both kernels against a CPU reference: lengths around the block and split boundaries, sliding window, bidirectional, ring order, causal chunks, and one key scored far above the rest so the tiled kernel has to rescale.
+
+**Cleanup after review.** The tiled kernel now writes its rescale matrix and takes that barrier only when a rescale happens. `multivec4/8_iq2_xxs` are compiled by the benchmark and test that use them, not at every model load.
+
+**Missed gate.** Inkling prefill attention gained 1.2-1.7x against a 2x target (the `P V` sum per query is the limit); kept, since it is not slower anywhere measured. A tiled Inkling kernel would be the next step.
+
+**Pre-existing, not fixed.** `--check` on Inkling with a 20-token path prompt fails node parity (`ffn_moe_out` cos 0.9969), the same before and after.
+
+## Stage 17: Decision Models Run on Metal by Default
+
+A Nemotron 3.5 Decision answer took about 170 s because the default backend was the CPU, and one decision is a dense pass over the whole prompt. Decision models now default to Metal on macOS unless `--backend`, the environment, the config file or `--raw` says otherwise.
+
+| 127-token decision | Wall |
+|---|---:|
+| CPU (old default) | 166-174 s |
+| Metal | 2.5-4.6 s (GPU 1.34 s) |
+| `llama.cpp`, pp127 | about 1.1 s |
+
+The Metal-against-CPU check passes (top-1, node and logit gates).
+
+**Looked at, not adopted: `github.com/sqwishai/ippon`** (read, never installed or run). Its fast kernels need the M5 neural accelerators, it loads only `Q8_0` GGUF, and for Nemotron uses a BF16 (17 GB) or NVFP4 (7.1 GB) checkpoint; its own figures show the top answer changing on 2 of 25. Nothing there speeds up this M2.
+
+## Stage 18: Where This Round of Work Landed
+
+M2 Air, 16 GB, mostly single runs. Details are in Stages 15-17 and `LEARNINGS_SPECULATIVE.md`.
+
+| What | Before | After |
+|---|---:|---:|
+| Decision answer | ~170 s | 2.6 s |
+| First server request, 27B | 10.5 s | 2.3 s |
+| First server request, Inkling | 7.8 s | 0.59 s |
+| Code generation, 27B + 0.8B draft, through the server | 2.9-4.4 tok/s | 7.5 tok/s |
+| Decode at ~2,000 tokens, 0.8B | 40 tok/s | 76 tok/s |
+| Decode at ~2,000 tokens, Inkling | 8.5 tok/s | 12 tok/s |
+| 27B follow-up with reasoning dropped (short chat) | 4.7 s | 2.3 s |
+
+**Not improved.** A plain short question to the 27B still decodes at about 4.4 tok/s, and a long first prompt still takes about 75 s per 2,000 tokens: both are mostly weight multiplies. Creative writing is slower with a draft model (0.77-0.95x).
+
+**Measuring lessons.** 27B whole-token times ranged from 226 to 396 ms in one day on both old and new builds, so only alternating runs compare. A sleeping Mac inflated a scripted timing to 20 minutes (`caffeinate -i` avoids it). `--check` takes the model from `-m`; a bare path is read as the prompt.
+
+**Open.** Inkling `--check` with a 20-token path prompt fails node parity (`ffn_moe_out`, cos 0.9969), before and after these changes; greedy tokens match. Nemotron's pre-tokenizer still differs from `llama.cpp` (15 of 134 blocks under the Qwen rule). Greedy speculative output can differ from plain decode in long degenerate runs.
+
 ## Quick Study Map (Topics Worth Reading Deeper)
 If you want to go deeper into any of the foundations we used above, these are the exact search terms / textbook topics:
 1. **Unified Memory & Zero-Copy I/O**: POSIX `mmap`, macOS 16 KB VM pages, Metal `MTLResourceStorageModeShared` & `newBufferWithBytesNoCopy`, cold page wiring vs warm GPU time.

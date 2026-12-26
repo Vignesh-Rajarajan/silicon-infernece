@@ -94,6 +94,11 @@ impl MetalDevice {
         self.pipeline(gemm_kernel_name(ty))
     }
 
+    /// Returns the `gemm_t8_*` pipeline, the small-batch variant of `gemm_*`.
+    pub fn gemm_t8_pipeline(&self, ty: GgmlType) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        self.pipeline(&gemm_t8_kernel_name(ty))
+    }
+
     /// Returns the expert-grouped `moe_gate_up_grp_*` pipeline for a given `GgmlType`.
     pub fn moe_gate_up_grp_pipeline(
         &self,
@@ -127,6 +132,12 @@ impl MetalDevice {
             "moe_reduce_topk_f32",
             "prepare_qkvr_and_append_kv_f32",
             "decode_attention_f32",
+            "fa_gqa_block_f32",
+            "fa_gqa_tiled_128",
+            "fa_gqa_tiled_256",
+            "fa_ring_block_f32",
+            "fa_merge_f32",
+            "fa_merge_sink_gate_f32",
             // Step 3: Batched prefill kernels
             "embed_lookup_batch_iq4_xs",
             "rmsnorm_batch_f32",
@@ -167,6 +178,8 @@ impl MetalDevice {
             "matvec_gu_swiglu_iq2_s",
             "matvec_gu_swiglu_iq1_s",
             "matvec_gu_swiglu_iq1_m",
+            // Multi-vector matvec prototype
+            "multivec2_iq2_xxs",
         ];
         for name in fixed_names {
             self.compile_one(name)?;
@@ -201,6 +214,7 @@ impl MetalDevice {
         for ty in dense_types {
             self.compile_one(matvec_kernel_name(ty))?;
             self.compile_one(gemm_kernel_name(ty))?;
+            self.compile_one(&gemm_t8_kernel_name(ty))?;
         }
 
         let moe_types = [
@@ -229,7 +243,8 @@ impl MetalDevice {
         Ok(())
     }
 
-    fn compile_one(&mut self, name: &str) -> io::Result<()> {
+    /// Builds one more pipeline; for prototypes that only a benchmark or test dispatches.
+    pub fn compile_one(&mut self, name: &str) -> io::Result<()> {
         let ns_name = NSString::from_str(name);
         let func = self.library.newFunctionWithName(&ns_name).ok_or_else(|| {
             io::Error::new(
@@ -427,6 +442,24 @@ pub fn gemm_grid(n_out: usize, t_len: usize) -> MTLSize {
         height: t_len.div_ceil(GEMM_TILE_TOKENS),
         depth: 1,
     }
+}
+
+/// Output rows and tokens covered by one `gemm_t8_*` threadgroup. Must match
+/// `DEFINE_GEMM_T8_KERNEL` in `kernels/prefill.metal`.
+pub const GEMM_T8_TILE_ROWS: usize = 128;
+pub const GEMM_T8_TILE_TOKENS: usize = 8;
+
+/// Threadgroup grid for one `gemm_t8_*` dispatch. Threads per group: `GEMM_TG_THREADS`.
+pub fn gemm_t8_grid(n_out: usize, t_len: usize) -> MTLSize {
+    MTLSize {
+        width: n_out.div_ceil(GEMM_T8_TILE_ROWS),
+        height: t_len.div_ceil(GEMM_T8_TILE_TOKENS),
+        depth: 1,
+    }
+}
+
+pub fn gemm_t8_kernel_name(ty: GgmlType) -> String {
+    gemm_kernel_name(ty).replacen("gemm_", "gemm_t8_", 1)
 }
 
 pub fn gemm_kernel_name(ty: GgmlType) -> &'static str {

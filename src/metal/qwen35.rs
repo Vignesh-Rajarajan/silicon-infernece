@@ -15,12 +15,15 @@ use objc2_metal::{
     MTLSize,
 };
 
+use crate::metal::attention::{encode_gqa_chunk, encode_gqa_decode, partial_bytes, tiled_supports, DecodeBuffers, Heads};
 use crate::gguf::{GgmlType, GgufFile};
 use crate::metal::buffers::{
     alloc_shared, F32ArenaBuilder, F32Slice, IqGrids, MtlBuf, WeightRef, ZeroCopyWeights,
     MAX_PREFILL_CHUNK,
 };
-use crate::metal::device::{gemm_grid, MetalDevice, GEMM_TG_THREADS};
+use crate::metal::device::{
+    gemm_grid, gemm_t8_grid, MetalDevice, GEMM_T8_TILE_TOKENS, GEMM_TG_THREADS,
+};
 use crate::metal::MetalTokenStats;
 use crate::mmap::MmapFile;
 use crate::model::qwen35::Qwen35Config;
@@ -204,8 +207,23 @@ fn zero_buf(buf: &MtlBuf) {
     }
 }
 
+/// Snapshots kept per state, oldest dropped first.
+const SNAPSHOTS: usize = 2;
+
+/// A copy of the recurrent state at `pos`. The KV rows before `pos` stay in place, so this is all
+/// it takes to go back there.
+struct Qwen35Snapshot {
+    pos: usize,
+    conv: Vec<MtlBuf>,
+    ssm: Vec<MtlBuf>,
+}
+
 /// GPU recurrent + KV state for one Qwen 3.5 sequence.
 pub struct MetalQwen35State {
+    /// Oldest first. Every one is at or before `pos`.
+    snapshots: Vec<Qwen35Snapshot>,
+    /// Buffers of dropped snapshots, for the next one.
+    spare: Vec<Qwen35Snapshot>,
     pub conv_state: Vec<MtlBuf>,
     pub ssm_state: Vec<MtlBuf>,
     pub kv_k: Vec<MtlBuf>,
@@ -246,6 +264,8 @@ impl MetalQwen35State {
             }
         }
         Ok(Self {
+            snapshots: Vec::new(),
+            spare: Vec::new(),
             conv_state,
             ssm_state,
             kv_k,
@@ -255,7 +275,28 @@ impl MetalQwen35State {
         })
     }
 
+    /// Goes back to the snapshot taken at `pos`; false if there is none. Later ones are dropped,
+    /// because the KV rows under them will be overwritten.
+    pub fn rewind(&mut self, pos: usize) -> bool {
+        let Some(at) = self.snapshots.iter().position(|s| s.pos == pos) else {
+            return false;
+        };
+        self.spare.extend(self.snapshots.drain(at + 1..));
+        let snapshot = &self.snapshots[at];
+        for (src, dst) in snapshot.conv.iter().zip(&self.conv_state).chain(snapshot.ssm.iter().zip(&self.ssm_state)) {
+            copy_buf(src, dst);
+        }
+        self.pos = pos;
+        true
+    }
+
+    /// Positions `rewind` can go back to.
+    pub fn snapshot_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.snapshots.iter().map(|s| s.pos)
+    }
+
     pub fn reset(&mut self) {
+        self.spare.append(&mut self.snapshots);
         self.pos = 0;
         for b in &self.conv_state {
             zero_buf(b);
@@ -263,6 +304,33 @@ impl MetalQwen35State {
         for b in &self.ssm_state {
             zero_buf(b);
         }
+    }
+}
+
+/// Most tokens that can be fed after one checkpoint.
+pub const JOURNAL_TOKENS: usize = 16;
+
+/// What it takes to undo the last tokens of a `MetalQwen35State`: a copy of the recurrent state
+/// at the checkpoint, and each recurrent layer's inputs since, to replay the ones that are kept.
+pub struct Qwen35Journal {
+    conv: Vec<MtlBuf>,
+    ssm: Vec<MtlBuf>,
+    mixed: Vec<MtlBuf>,
+    alpha: Vec<MtlBuf>,
+    beta: Vec<MtlBuf>,
+    logits: MtlBuf,
+    start_pos: usize,
+    len: usize,
+}
+
+fn copy_buf(src: &MtlBuf, dst: &MtlBuf) {
+    debug_assert_eq!(src.length(), dst.length());
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            src.contents().as_ptr() as *const u8,
+            dst.contents().as_ptr() as *mut u8,
+            src.length(),
+        );
     }
 }
 
@@ -275,6 +343,8 @@ struct Scratch {
     k_ssm: MtlBuf,
     v_ssm: MtlBuf,
     y_ssm: MtlBuf,
+    /// Per-split results of the one-token attention block pass.
+    fa_partial: MtlBuf,
     z: MtlBuf,
     alpha: MtlBuf,
     beta: MtlBuf,
@@ -312,6 +382,7 @@ impl Scratch {
             v_ssm: f32_buf(max_t * cfg.value_dim())?,
             y_ssm: f32_buf(max_t * cfg.value_dim())?,
             z: f32_buf(max_t * cfg.value_dim())?,
+            fa_partial: alloc_shared(device, partial_bytes(cfg.head_count, cfg.head_dim, 1))?,
             alpha: f32_buf(max_t * cfg.ssm_n_v_heads)?,
             beta: f32_buf(max_t * cfg.ssm_n_v_heads)?,
             qg: f32_buf(max_t * q_dim * 2)?,
@@ -495,6 +566,150 @@ impl<'a> MetalQwen35Model<'a> {
 
     pub fn new_state_with_max_ctx(&self, max_ctx: usize) -> io::Result<MetalQwen35State> {
         MetalQwen35State::with_max_ctx(&self.dev.device, &self.cfg, max_ctx)
+    }
+
+    /// Records the current position for `rewind`.
+    pub fn snapshot(&self, state: &mut MetalQwen35State) -> io::Result<()> {
+        if state.snapshot_positions().any(|p| p == state.pos) {
+            return Ok(());
+        }
+        if state.snapshots.len() == SNAPSHOTS {
+            let oldest = state.snapshots.remove(0);
+            state.spare.push(oldest);
+        }
+        let mut snapshot = match state.spare.pop() {
+            Some(s) => s,
+            None => {
+                let alloc = |bufs: &[MtlBuf]| -> io::Result<Vec<MtlBuf>> {
+                    bufs.iter().map(|b| alloc_shared(&self.dev.device, b.length())).collect()
+                };
+                Qwen35Snapshot { pos: 0, conv: alloc(&state.conv_state)?, ssm: alloc(&state.ssm_state)? }
+            }
+        };
+        for (src, dst) in state.conv_state.iter().zip(&snapshot.conv).chain(state.ssm_state.iter().zip(&snapshot.ssm)) {
+            copy_buf(src, dst);
+        }
+        snapshot.pos = state.pos;
+        state.snapshots.push(snapshot);
+        Ok(())
+    }
+
+    pub fn new_journal(&self) -> io::Result<Qwen35Journal> {
+        let cfg = &self.cfg;
+        let dev = &self.dev.device;
+        let mut j = Qwen35Journal {
+            conv: Vec::new(),
+            ssm: Vec::new(),
+            mixed: Vec::new(),
+            alpha: Vec::new(),
+            beta: Vec::new(),
+            logits: alloc_shared(dev, JOURNAL_TOKENS * cfg.vocab_size * 4)?,
+            start_pos: 0,
+            len: 0,
+        };
+        let hist = cfg.ssm_conv_kernel.saturating_sub(1) * cfg.qkv_dim() * 4;
+        let ssm = cfg.ssm_n_v_heads * cfg.ssm_state_size * cfg.ssm_state_size * 4;
+        for l in 0..cfg.block_count {
+            let size = |n: usize| if cfg.is_full_attn(l) { 16 } else { n.max(16) };
+            j.conv.push(alloc_shared(dev, size(hist))?);
+            j.ssm.push(alloc_shared(dev, size(ssm))?);
+            j.mixed.push(alloc_shared(dev, size(JOURNAL_TOKENS * cfg.qkv_dim() * 4))?);
+            j.alpha.push(alloc_shared(dev, size(JOURNAL_TOKENS * cfg.ssm_n_v_heads * 4))?);
+            j.beta.push(alloc_shared(dev, size(JOURNAL_TOKENS * cfg.ssm_n_v_heads * 4))?);
+        }
+        Ok(j)
+    }
+
+    /// Marks the point `rollback` counts from.
+    pub fn checkpoint(&self, state: &MetalQwen35State, journal: &mut Qwen35Journal) {
+        for l in 0..self.cfg.block_count {
+            if !self.cfg.is_full_attn(l) {
+                copy_buf(&state.conv_state[l], &journal.conv[l]);
+                copy_buf(&state.ssm_state[l], &journal.ssm[l]);
+            }
+        }
+        journal.start_pos = state.pos;
+        journal.len = 0;
+    }
+
+    /// Feeds `tokens` and returns the logits after each of them, concatenated.
+    pub fn forward_journaled(
+        &self,
+        tokens: &[u32],
+        state: &mut MetalQwen35State,
+        journal: &mut Qwen35Journal,
+    ) -> Vec<f32> {
+        let t_len = tokens.len();
+        let pos = state.pos;
+        assert!(t_len > 0 && journal.len + t_len <= JOURNAL_TOKENS, "journal overflow");
+        assert_eq!(pos, journal.start_pos + journal.len, "state moved since the checkpoint");
+        assert!(pos + t_len <= state.max_ctx, "Context limit exceeded");
+        self.write_embeddings(tokens);
+        let cfg = &self.cfg;
+        let d = cfg.embedding_length;
+        let cmd = self.dev.queue.commandBuffer().expect("commandBuffer failed");
+        let enc = cmd.computeCommandEncoder().expect("encoder failed");
+        for l in 0..cfg.block_count {
+            self.encode_layer(&enc, l, pos, t_len, state);
+            if !cfg.is_full_attn(l) {
+                let at = journal.len;
+                let n_v = cfg.ssm_n_v_heads;
+                self.encode_copy(&enc, &self.scratch.mixed, &journal.mixed[l], at * cfg.qkv_dim(), t_len * cfg.qkv_dim());
+                self.encode_copy(&enc, &self.scratch.alpha, &journal.alpha[l], at * n_v, t_len * n_v);
+                self.encode_copy(&enc, &self.scratch.beta, &journal.beta[l], at * n_v, t_len * n_v);
+            }
+        }
+        self.encode_rmsnorm(&enc, &self.scratch.x, self.output_norm, &self.scratch.x_norm, d, t_len);
+        self.encode_linear(&enc, self.output_weight, &self.scratch.x_norm, &journal.logits, d, cfg.vocab_size, t_len);
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        state.pos += t_len;
+        journal.len += t_len;
+        read_buf_f32(&journal.logits, t_len * cfg.vocab_size)
+    }
+
+    /// Keeps the first `keep` tokens fed since the checkpoint and forgets the rest. Full-attention
+    /// layers only need `pos` moved back: later tokens overwrite the stale KV rows.
+    pub fn rollback(&self, state: &mut MetalQwen35State, journal: &mut Qwen35Journal, keep: usize) {
+        assert!(keep <= journal.len);
+        if keep == journal.len {
+            return;
+        }
+        let cmd = self.dev.queue.commandBuffer().expect("commandBuffer failed");
+        let enc = cmd.computeCommandEncoder().expect("encoder failed");
+        for (l, layer) in self.layers.iter().enumerate() {
+            let LayerKind::Delta(w) = &layer.kind else { continue };
+            copy_buf(&journal.conv[l], &state.conv_state[l]);
+            copy_buf(&journal.ssm[l], &state.ssm_state[l]);
+            if keep > 0 {
+                let inputs = [&journal.mixed[l], &journal.alpha[l], &journal.beta[l]];
+                self.encode_recurrence(&enc, w, keep, inputs, &state.conv_state[l], &state.ssm_state[l]);
+            }
+        }
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        state.pos = journal.start_pos + keep;
+        journal.len = keep;
+    }
+
+    fn encode_copy(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        src: &MtlBuf,
+        dst: &MtlBuf,
+        dst_at: usize,
+        n: usize,
+    ) {
+        let p = VecParams { n: n as u32, scalar: 0.0 };
+        enc.setComputePipelineState(self.dev.pipeline("copy_vec_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&**src), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&**dst), dst_at * 4, 1);
+            set_bytes(enc, &p, 2);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(n.div_ceil(256)), size1d(256));
     }
 
     fn write_embeddings(&self, tokens: &[u32]) {
@@ -863,28 +1078,7 @@ impl<'a> MetalQwen35Model<'a> {
                             size1d(256),
                         );
 
-                        let ap = LlamaAttnParams {
-                            n_heads: cfg.head_count as u32,
-                            n_kv_heads: cfg.head_count_kv as u32,
-                            head_dim: cfg.head_dim as u32,
-                            start_pos: pos as u32,
-                            t_len: 1,
-                            sliding_window: 0,
-                            scale: 1.0 / (cfg.head_dim as f32).sqrt(),
-                            _pad: 0,
-                        };
-                        enc.setComputePipelineState(self.dev.pipeline("llama_gqa_attention_f32"));
-                        unsafe {
-                            enc.setBuffer_offset_atIndex(Some(&*self.scratch.q), 0, 0);
-                            enc.setBuffer_offset_atIndex(Some(&*state.kv_k[l]), 0, 1);
-                            enc.setBuffer_offset_atIndex(Some(&*state.kv_v[l]), 0, 2);
-                            enc.setBuffer_offset_atIndex(Some(&*self.scratch.attn_heads), 0, 3);
-                            set_bytes(enc, &ap, 4);
-                        }
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            MTLSize { width: cfg.head_count, height: 1, depth: 1 },
-                            size1d(128),
-                        );
+                        self.encode_attention(enc, pos, 1, &state.kv_k[l], &state.kv_v[l]);
 
                         let gp = SigmoidParams { n: q_dim as u32, _pad: 0 };
                         enc.setComputePipelineState(self.dev.pipeline("qwen35_mul_sigmoid_gate_f32"));
@@ -953,6 +1147,96 @@ impl<'a> MetalQwen35Model<'a> {
 
         state.pos += 1;
         acc.into_iter().map(|(k, (ms, b, c))| (k, ms, b, c)).collect()
+    }
+
+    /// Per-stage GPU time for one prefill chunk. Each layer's attention or DeltaNet block runs
+    /// whole, then its weight multiplies are replayed alone (they only rewrite their outputs);
+    /// the difference is everything else in the block. The final norm and LM head are left out.
+    pub fn profile_chunk(
+        &self,
+        tokens: &[u32],
+        state: &mut MetalQwen35State,
+    ) -> Vec<(&'static str, f64)> {
+        use std::collections::BTreeMap;
+
+        let cfg = &self.cfg;
+        let d = cfg.embedding_length;
+        let ffn = cfg.feed_forward_length;
+        let t_len = tokens.len();
+        assert!((2..=MAX_PREFILL_CHUNK).contains(&t_len), "chunk of 2..={MAX_PREFILL_CHUNK} tokens");
+        let start_pos = state.pos;
+        assert!(start_pos + t_len <= state.max_ctx, "Context limit exceeded");
+        self.write_embeddings(tokens);
+
+        let run = |f: &dyn Fn(&ProtocolObject<dyn MTLComputeCommandEncoder>)| -> f64 {
+            let cmd = self.dev.queue.commandBuffer().unwrap();
+            let enc = cmd.computeCommandEncoder().unwrap();
+            f(&enc);
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            (cmd.GPUEndTime() - cmd.GPUStartTime()).max(0.0) * 1000.0
+        };
+        let mut acc: BTreeMap<&'static str, f64> = BTreeMap::new();
+        let mut add = |stage: &'static str, ms: f64| *acc.entry(stage).or_default() += ms;
+        let s = &self.scratch;
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            add("01_norms_res", run(&|enc| {
+                self.encode_rmsnorm(enc, &s.x, layer.attn_norm, &s.x_norm, d, t_len)
+            }));
+            match &layer.kind {
+                LayerKind::Delta(w) => {
+                    let block = run(&|enc| {
+                        self.encode_delta(enc, w, t_len, &state.conv_state[l], &state.ssm_state[l])
+                    });
+                    let proj = run(&|enc| {
+                        self.encode_linear(enc, w.qkv, &s.x_norm, &s.mixed, d, cfg.qkv_dim(), t_len);
+                        self.encode_linear(enc, w.z, &s.x_norm, &s.z, d, cfg.value_dim(), t_len);
+                        self.encode_alpha_beta(enc, w.alpha, w.beta, d, cfg.ssm_n_v_heads, t_len);
+                    });
+                    let out = run(&|enc| {
+                        self.encode_linear(enc, w.out, &s.y_ssm, &s.attn_out, cfg.value_dim(), d, t_len)
+                    });
+                    add("02_delta_proj", proj);
+                    add("03_delta_recurrence", block - proj - out);
+                    add("04_delta_out", out);
+                }
+                LayerKind::Full(w) => {
+                    let (kv_k, kv_v) = (&state.kv_k[l], &state.kv_v[l]);
+                    let block = run(&|enc| self.encode_full(enc, w, start_pos, t_len, kv_k, kv_v));
+                    // The block leaves the RoPE'd K and its V in scratch; both are rewritten here.
+                    let proj = run(&|enc| {
+                        self.encode_linear(enc, w.q, &s.x_norm, &s.qg, d, cfg.q_dim() * 2, t_len);
+                        self.encode_linear(enc, w.k, &s.x_norm, &s.k, d, cfg.kv_dim(), t_len);
+                        self.encode_linear(enc, w.v, &s.x_norm, &s.v, d, cfg.kv_dim(), t_len);
+                    });
+                    let out = run(&|enc| {
+                        self.encode_linear(enc, w.out, &s.attn_heads, &s.attn_out, cfg.q_dim(), d, t_len)
+                    });
+                    add("05_full_proj", proj);
+                    add("06_full_attention", block - proj - out);
+                    add("07_full_out", out);
+                }
+            }
+            add("01_norms_res", run(&|enc| {
+                self.encode_add_inplace(enc, &s.x, &s.attn_out, t_len * d);
+                self.encode_rmsnorm(enc, &s.x, layer.post_norm, &s.x_norm, d, t_len);
+            }));
+            add("08_ffn_gate_up", run(&|enc| {
+                self.encode_linear(enc, layer.ffn_gate, &s.x_norm, &s.ffn_gate, d, ffn, t_len);
+                self.encode_linear(enc, layer.ffn_up, &s.x_norm, &s.ffn_up, d, ffn, t_len);
+            }));
+            add("09_ffn_swiglu", run(&|enc| self.encode_swiglu(enc, t_len * ffn)));
+            add("10_ffn_down", run(&|enc| {
+                self.encode_linear(enc, layer.ffn_down, &s.ffn_gate, &s.ffn_out, ffn, d, t_len)
+            }));
+            add("01_norms_res", run(&|enc| {
+                self.encode_add_inplace(enc, &s.x, &s.ffn_out, t_len * d)
+            }));
+        }
+        state.pos += t_len;
+        acc.into_iter().collect()
     }
 
     pub fn prefill(
@@ -1081,11 +1365,60 @@ impl<'a> MetalQwen35Model<'a> {
         let cfg = &self.cfg;
         let d = cfg.embedding_length;
         let qkv_dim = cfg.qkv_dim();
-        let key_dim = cfg.key_dim();
         let value_dim = cfg.value_dim();
         self.encode_linear(enc, w.qkv, &self.scratch.x_norm, &self.scratch.mixed, d, qkv_dim, t_len);
         self.encode_linear(enc, w.z, &self.scratch.x_norm, &self.scratch.z, d, value_dim, t_len);
         self.encode_alpha_beta(enc, w.alpha, w.beta, d, cfg.ssm_n_v_heads, t_len);
+        let inputs = [&self.scratch.mixed, &self.scratch.alpha, &self.scratch.beta];
+        self.encode_recurrence(enc, w, t_len, inputs, conv_state, ssm_state);
+        let gp = GatedRmsParams {
+            n_heads: cfg.ssm_n_v_heads as u32,
+            head_dim: cfg.ssm_state_size as u32,
+            t_len: t_len as u32,
+            eps: cfg.rms_norm_eps,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("qwen35_gated_rmsnorm_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*self.scratch.y_ssm), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&*self.scratch.z), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), w.ssm_norm.offset, 2);
+            set_bytes(enc, &gp, 3);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: cfg.ssm_n_v_heads,
+                height: t_len,
+                depth: 1,
+            },
+            size1d(128),
+        );
+
+        self.encode_linear(
+            enc,
+            w.out,
+            &self.scratch.y_ssm,
+            &self.scratch.attn_out,
+            value_dim,
+            d,
+            t_len,
+        );
+    }
+
+    /// The part of a DeltaNet layer that reads and writes recurrent state. It touches no large
+    /// weights, so replaying it is cheap.
+    fn encode_recurrence(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        w: &DeltaW,
+        t_len: usize,
+        [mixed, alpha, beta]: [&MtlBuf; 3],
+        conv_state: &MtlBuf,
+        ssm_state: &MtlBuf,
+    ) {
+        let cfg = &self.cfg;
+        let qkv_dim = cfg.qkv_dim();
+        let key_dim = cfg.key_dim();
+        let value_dim = cfg.value_dim();
 
         let cp = ConvParams {
             channels: qkv_dim as u32,
@@ -1095,7 +1428,7 @@ impl<'a> MetalQwen35Model<'a> {
         };
         enc.setComputePipelineState(self.dev.pipeline("qwen35_conv1d_silu_f32"));
         unsafe {
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.mixed), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&**mixed), 0, 0);
             enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), w.conv.offset, 1);
             enc.setBuffer_offset_atIndex(Some(&**conv_state), 0, 2);
             enc.setBuffer_offset_atIndex(Some(&*self.scratch.conv_out), 0, 3);
@@ -1165,8 +1498,8 @@ impl<'a> MetalQwen35Model<'a> {
             enc.setBuffer_offset_atIndex(Some(&*self.scratch.q_ssm), 0, 0);
             enc.setBuffer_offset_atIndex(Some(&*self.scratch.k_ssm), 0, 1);
             enc.setBuffer_offset_atIndex(Some(&*self.scratch.v_ssm), 0, 2);
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.alpha), 0, 3);
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.beta), 0, 4);
+            enc.setBuffer_offset_atIndex(Some(&**alpha), 0, 3);
+            enc.setBuffer_offset_atIndex(Some(&**beta), 0, 4);
             enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), w.dt_bias.offset, 5);
             enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), w.ssm_a.offset, 6);
             enc.setBuffer_offset_atIndex(Some(&**ssm_state), 0, 7);
@@ -1180,38 +1513,6 @@ impl<'a> MetalQwen35Model<'a> {
                 depth: 1,
             },
             size1d(128),
-        );
-
-        let gp = GatedRmsParams {
-            n_heads: cfg.ssm_n_v_heads as u32,
-            head_dim: cfg.ssm_state_size as u32,
-            t_len: t_len as u32,
-            eps: cfg.rms_norm_eps,
-        };
-        enc.setComputePipelineState(self.dev.pipeline("qwen35_gated_rmsnorm_f32"));
-        unsafe {
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.y_ssm), 0, 0);
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.z), 0, 1);
-            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), w.ssm_norm.offset, 2);
-            set_bytes(enc, &gp, 3);
-        }
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize {
-                width: cfg.ssm_n_v_heads,
-                height: t_len,
-                depth: 1,
-            },
-            size1d(128),
-        );
-
-        self.encode_linear(
-            enc,
-            w.out,
-            &self.scratch.y_ssm,
-            &self.scratch.attn_out,
-            value_dim,
-            d,
-            t_len,
         );
     }
 
@@ -1275,32 +1576,7 @@ impl<'a> MetalQwen35Model<'a> {
             size1d(256),
         );
 
-        let ap = LlamaAttnParams {
-            n_heads: cfg.head_count as u32,
-            n_kv_heads: cfg.head_count_kv as u32,
-            head_dim: cfg.head_dim as u32,
-            start_pos: start_pos as u32,
-            t_len: t_len as u32,
-            sliding_window: 0,
-            scale: 1.0 / (cfg.head_dim as f32).sqrt(),
-            _pad: 0,
-        };
-        enc.setComputePipelineState(self.dev.pipeline("llama_gqa_attention_f32"));
-        unsafe {
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.q), 0, 0);
-            enc.setBuffer_offset_atIndex(Some(&**kv_k), 0, 1);
-            enc.setBuffer_offset_atIndex(Some(&**kv_v), 0, 2);
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.attn_heads), 0, 3);
-            set_bytes(enc, &ap, 4);
-        }
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize {
-                width: cfg.head_count,
-                height: t_len,
-                depth: 1,
-            },
-            size1d(128),
-        );
+        self.encode_attention(enc, start_pos, t_len, kv_k, kv_v);
 
         let gp = SigmoidParams {
             n: (t_len * q_dim) as u32,
@@ -1322,6 +1598,67 @@ impl<'a> MetalQwen35Model<'a> {
             q_dim,
             cfg.embedding_length,
             t_len,
+        );
+    }
+
+    /// Full attention of `scratch.q` against positions `[0, start_pos + t_len)`.
+    fn encode_attention(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        start_pos: usize,
+        t_len: usize,
+        kv_k: &MtlBuf,
+        kv_v: &MtlBuf,
+    ) {
+        let cfg = &self.cfg;
+        if t_len == 1 {
+            let buffers = DecodeBuffers {
+                q: &self.scratch.q,
+                kv_k,
+                kv_v,
+                partial: &self.scratch.fa_partial,
+                out: &self.scratch.attn_heads,
+            };
+            let heads = Heads {
+                n_heads: cfg.head_count,
+                n_kv_heads: cfg.head_count_kv,
+                head_dim: cfg.head_dim,
+            };
+            encode_gqa_decode(&self.dev, enc, &buffers, heads, 0, start_pos + 1);
+            return;
+        }
+        if tiled_supports(cfg.head_dim) {
+            let heads = Heads {
+                n_heads: cfg.head_count,
+                n_kv_heads: cfg.head_count_kv,
+                head_dim: cfg.head_dim,
+            };
+            let buffers: [&ProtocolObject<dyn MTLBuffer>; 4] =
+                [&self.scratch.q, kv_k, kv_v, &self.scratch.attn_heads];
+            encode_gqa_chunk(&self.dev, enc, buffers, heads, start_pos, t_len, 0, 0);
+            return;
+        }
+        let ap = LlamaAttnParams {
+            n_heads: cfg.head_count as u32,
+            n_kv_heads: cfg.head_count_kv as u32,
+            head_dim: cfg.head_dim as u32,
+            start_pos: start_pos as u32,
+            t_len: t_len as u32,
+            sliding_window: 0,
+            scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+            _pad: 0,
+        };
+        enc.setComputePipelineState(self.dev.pipeline("llama_gqa_attention_f32"));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&*self.scratch.q), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&**kv_k), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&**kv_v), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(&*self.scratch.attn_heads), 0, 3);
+            set_bytes(enc, &ap, 4);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: cfg.head_count, height: t_len, depth: 1 },
+            size1d(128),
         );
     }
 
@@ -1449,7 +1786,18 @@ impl<'a> MetalQwen35Model<'a> {
             row_bytes: row_bytes as u32,
             t_len: t_len as u32,
         };
-        enc.setComputePipelineState(self.dev.gemm_pipeline(w.ty));
+        // Speculative verification feeds a few tokens at a time. `gemm_*` costs the same from 1
+        // to 16 tokens, so small batches use the 8-token tile; two tokens of `IQ2_XXS` are
+        // cheaper still as two multi-vector passes.
+        let (pipeline, grid) = if w.ty == GgmlType::IQ2XXS && t_len <= 2 {
+            let grid = MTLSize { width: n_out.div_ceil(16), height: t_len.div_ceil(2), depth: 1 };
+            (self.dev.pipeline("multivec2_iq2_xxs"), grid)
+        } else if t_len <= GEMM_T8_TILE_TOKENS {
+            (self.dev.gemm_t8_pipeline(w.ty), gemm_t8_grid(n_out, t_len))
+        } else {
+            (self.dev.gemm_pipeline(w.ty), gemm_grid(n_out, t_len))
+        };
+        enc.setComputePipelineState(pipeline);
         unsafe {
             enc.setBuffer_offset_atIndex(Some(&*self.weights.buffers[w.buf_idx]), w.offset, 0);
             enc.setBuffer_offset_atIndex(Some(&**x), 0, 1);
@@ -1457,10 +1805,7 @@ impl<'a> MetalQwen35Model<'a> {
             enc.setBuffer_offset_atIndex(Some(&*self.grids_buf), 0, 3);
             set_bytes(enc, &p, 4);
         }
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            gemm_grid(n_out, t_len),
-            size1d(GEMM_TG_THREADS),
-        );
+        enc.dispatchThreadgroups_threadsPerThreadgroup(grid, size1d(GEMM_TG_THREADS));
     }
 
     fn encode_rmsnorm(

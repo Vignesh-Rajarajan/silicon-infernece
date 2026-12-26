@@ -17,6 +17,7 @@ use objc2_metal::{
     MTLSize,
 };
 
+use crate::metal::attention::{encode_gqa_chunk, encode_gqa_decode, partial_bytes, tiled_supports, DecodeBuffers, Heads};
 use crate::gguf::GgufFile;
 use crate::metal::buffers::{
     alloc_shared, F32ArenaBuilder, F32Slice, IqGrids, MtlBuf, WeightRef, ZeroCopyWeights,
@@ -206,6 +207,8 @@ struct LlamaScratch {
     k: MtlBuf,
     v: MtlBuf,
     attn_heads: MtlBuf,
+    /// Per-split results of the one-token attention block pass.
+    fa_partial: MtlBuf,
     attn_out: MtlBuf,
     gate: MtlBuf,
     up: MtlBuf,
@@ -231,6 +234,7 @@ impl LlamaScratch {
             k: f32_buf(max_t * kv_dim)?,
             v: f32_buf(max_t * kv_dim)?,
             attn_heads: f32_buf(max_t * q_dim)?,
+            fa_partial: alloc_shared(device, partial_bytes(cfg.head_count, cfg.head_dim, 1))?,
             attn_out: f32_buf(max_t * d)?,
             gate: f32_buf(max_t * ffn_dim)?,
             up: f32_buf(max_t * ffn_dim)?,
@@ -1082,6 +1086,38 @@ impl<'a> MetalLlamaModel<'a> {
         state: &MetalLlamaState,
         total_seq_len: u32,
     ) {
+        if t_len == 1 {
+            let seq_len = if total_seq_len > 0 { total_seq_len as usize } else { start_pos + 1 };
+            let window = self.cfg.sliding_window;
+            let first_key = if window > 0 { seq_len.saturating_sub(window) } else { 0 };
+            let buffers = DecodeBuffers {
+                q: &self.scratch.q,
+                kv_k: &state.kv_k[l],
+                kv_v: &state.kv_v[l],
+                partial: &self.scratch.fa_partial,
+                out: &self.scratch.attn_heads,
+            };
+            let heads = Heads {
+                n_heads: self.cfg.head_count,
+                n_kv_heads: self.cfg.head_count_kv,
+                head_dim: self.cfg.head_dim,
+            };
+            encode_gqa_decode(&self.dev, enc, &buffers, heads, first_key, seq_len - first_key);
+            return;
+        }
+        if tiled_supports(self.cfg.head_dim) {
+            let heads = Heads {
+                n_heads: self.cfg.head_count,
+                n_kv_heads: self.cfg.head_count_kv,
+                head_dim: self.cfg.head_dim,
+            };
+            let buffers: [&ProtocolObject<dyn MTLBuffer>; 4] =
+                [&self.scratch.q, &state.kv_k[l], &state.kv_v[l], &self.scratch.attn_heads];
+            let window = self.cfg.sliding_window;
+            let total = total_seq_len as usize;
+            encode_gqa_chunk(&self.dev, enc, buffers, heads, start_pos, t_len, window, total);
+            return;
+        }
         let p = LlamaAttnParams {
             n_heads: self.cfg.head_count as u32,
             n_kv_heads: self.cfg.head_count_kv as u32,
