@@ -35,6 +35,16 @@ Measured on one **16 GB Apple M2 MacBook Air** (100 GB/s unified memory, F16 KV 
 | CPU (8 threads, `--emu` integer `vec_dot`) | `~2.46 tok/s` | — | supported (`--backend cpu --decide`) |
 | parity vs. CPU / `llama.cpp` | **32/32 greedy**, `logits_cos = 1.000000` | **4/4 greedy**, `logits_cos = 1.000000` | **141/141 tok**, `logits_cos = 1.000000`, `~1e-6` prob vs `libllama` |
 
+### Long context (Metal, M2, ~2,000-token prompt)
+
+| Model | Decode per token, before -> after the block attention kernels |
+|---|---|
+| Qwen3.5-0.8B | 25 -> 13 ms |
+| Inkling-2-Mini | 118 -> 82 ms |
+| Qwen3.8-27B | about 3-9% faster (attention 38 -> 9 ms) |
+
+Single runs; see `LEARNINGS.md`, Stage 16. The table above was measured before these kernels.
+
 ### Gemma 4 E2B (`.litertlm`, Neural Engine)
 
 Same machine, with the `.aimodel` already cached:
@@ -47,7 +57,7 @@ Same machine, with the `.aimodel` already cached:
 | peak memory | `0.52 GB` (short text run), `1.8–2.1 GB` with an image |
 | first load on a Mac | `~30–40 s` once, while Core AI compiles the decoder |
 
-> **First-commit warmup note:** On the very first GPU commit in a process, macOS wires the 16 KB pages of the zero-copy `mmap` buffer into GPU page tables (~6–10 s one-time cost). In `--repl` and `--serve` modes this is paid once at startup; every subsequent turn runs at full GPU speed.
+> **First-commit warmup note:** On the very first GPU commit in a process, macOS wires the 16 KB pages of the zero-copy `mmap` buffer into GPU page tables (~6–10 s one-time cost). In `--repl` and `--serve` modes a warm-up pass pays it at startup, not on the first request; every subsequent turn runs at full GPU speed.
 
 ---
 
@@ -117,10 +127,18 @@ REPL slash commands: `/clear` (reset KV cache), `/thinking` (toggle thinking dis
 silicon-infer -m <target.gguf> --draft-model <small.gguf> --backend metal --repl
 ```
 
-`--draft-model` works for one-off prompts, `--repl` and `--serve`. A small model drafts up to 7 tokens and the target checks them in one pass, fewer or none while the draft is often wrong (`--no-draft-adaptive` to always draft). On an M2 with Qwen3.8-27B and a Qwen3.5-0.8B draft it was about 2.3x faster on code and no faster on factual or creative text.
+`--draft-model` works for one-off prompts, `--repl` and `--serve`. A small model drafts up to 7 tokens and the target checks them in one pass, fewer or none while the draft is often wrong (`--no-draft-adaptive` to always draft). The draft must share the target's vocabulary.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--draft-tokens <k>` | `7` | Draft tokens per round, 0 to 15 (0 decodes plainly) |
+| `--no-draft-adaptive` | off | Draft `k` tokens every round |
+| `--draft-ngram <n>` | off | Draft by copying what followed the last `n` tokens; works without `--draft-model` |
+
+On an M2 with Qwen3.8-27B and a Qwen3.5-0.8B draft, code was about 2.3x faster (single-shot eval), factual text about the same, and **creative writing slower** (0.77-0.95x): leave the draft off for prose. Greedy output matched plain decoding except in long runs of repeated tokens.
 
 #### OpenAI-compatible HTTP server (`--serve`)
-Starts a zero-dependency local server with SSE streaming, `reasoning_content` separation, and exact token-prefix KV cache reuse:
+Starts a zero-dependency local server with SSE streaming, `reasoning_content` separation, and exact token-prefix KV cache reuse. On `qwen35`, a follow-up that drops `reasoning_content` or edits the last message rewinds to a snapshot and re-reads only what changed (also in `--repl`; switching conversations still re-reads everything):
 
 ```bash
 cargo run --release -- --serve --host 127.0.0.1 --port 8080
@@ -210,7 +228,7 @@ All options can be set via CLI flags, `SILICON_INFER_*` environment variables (l
 |---|---|---|---|---|
 | `-c, --config <path>` | `SILICON_INFER_CONFIG` | — | auto-lookup | Explicit JSON config file |
 | `-m, --model <path>` | `SILICON_INFER_MODEL` | `model_path` | *(required)* | Path to a GGUF or `.litertlm` model (`~/` supported) |
-| `--backend <cpu\|metal>` | `SILICON_INFER_BACKEND` | `backend` | `cpu` (`metal` for `--repl`/`--serve`) | Execution backend |
+| `--backend <cpu\|metal>` | `SILICON_INFER_BACKEND` | `backend` | `cpu` (`metal` for `--repl`/`--serve`, and for decision models on macOS) | Execution backend |
 | `--ctx-size <N>` | `SILICON_INFER_CTX_SIZE` | `ctx_size` | `4096` | Global KV cache context capacity |
 | `--peak-bw <GB/s>` | `SILICON_INFER_PEAK_BW_GBS` | `peak_bw_gbs` | `100.0` | Peak memory bandwidth for `--bench` % |
 | `--host <addr>` | `SILICON_INFER_HOST` | `host` | `127.0.0.1` | Bind address for `--serve` |
@@ -249,12 +267,13 @@ Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 ├── build.rs                     # Concatenates kernels/*.metal; AOT xcrun metal w/ runtime fallback
 ├── silicon-infer.example.json   # Example runtime configuration file
 ├── LEARNINGS.md                 # Full engineering & optimization journal
+├── LEARNINGS_SPECULATIVE.md     # Speculative decoding and rewind: every try and miss
 ├── docs/state-machines.md       # Every state machine: states, transitions, invariants, tests
 ├── kernels/
 │   ├── dequant.metal            # 15 GGML decode dot/matvec kernels + embedding lookup
 │   ├── ops.metal                # RMSNorm, static/dynamic short-convs, AttnRes, F16 loop ctrl
 │   ├── moe.metal                # Zero-readback GPU decode router, fused gate+up, Q2_0 down
-│   ├── attention.metal          # Q/K/V/R prep, F16 ring/global KV append, online-softmax + sink
+│   ├── attention.metal          # Q/K/V/R prep, F16 ring/global KV append, block and tiled attention
 │   └── prefill.metal            # simdgroup_half8x8 GEMM (64-row × 32-token tiles), zero-atomic bucketed MoE, causal attn
 ├── src/
 │   ├── main.rs                  # CLI, REPL, --check, --bench, --profile
@@ -262,9 +281,10 @@ Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 │   ├── stream.rs                # Splits a reply into reasoning and answer from its tags
 │   ├── generation.rs            # The decode loop shared by every backend, and FinishReason
 │   ├── server.rs                # Zero-dep OpenAI-compatible HTTP/SSE server + prefix KV reuse
+│   ├── speculative.rs           # Draft / verify / rollback loop, adaptive draft length, n-grams
 │   ├── config.rs                # Inkling2Config (GGUF) + RuntimeConfig (CLI/env/JSON)
 │   ├── gguf.rs / mmap.rs        # Fast BufReader::seek_relative GGUF parser + zero-copy mmap
-│   ├── tokenizer.rs             # GPT-2 byte-level BPE + atomic special-token splitting
+│   ├── tokenizer.rs             # GPT-2 byte-level BPE (per-model pre-tokenizer rules) + SentencePiece
 │   ├── chat.rs                  # MiniJinja chat_template renderer, StopCriteria, ChatStreamFormatter
 │   ├── sampler.rs               # Greedy / temp / top-k / top-p / min-p / repetition penalty
 │   ├── engine.rs                # High-level CPU generation loop
@@ -272,16 +292,17 @@ Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 │   ├── ops/                     # CPU attention, MoE, short-conv, RMSNorm
 │   ├── quant/                   # 15 GGML formats: dequantizers, Q8_K/Q8_0 act quant, integer vec_dot
 │   ├── litertlm/                # .litertlm container, TFLite interpreter, vision, Core AI FFI, Gemma 4 engine
-│   ├── metal/                   # MTLDevice/pipelines, zero-copy NoCopy buffers, 1-cmd-buffer graph
-│   └── bin/compare.rs           # Automated tensor/logits diff harness vs llama.cpp dumps
+│   ├── metal/                   # MTLDevice/pipelines, buffers, graph; attention.rs, spec.rs, session.rs (rewind)
+│   └── bin/                     # compare.rs (diff vs llama.cpp dumps), spec_eval.rs (draft-model eval)
 ├── swift/                       # Core AI bridge (Neural Engine) and image loading
 ├── scripts/
 │   ├── litert_vision_parity.py  # Compares our vision encoder with Google's LiteRT
 │   ├── dump_ref.sh              # Builds & runs tools/dump_ref.c against Homebrew libllama
 │   └── generate_oracle.py       # Generates Python gguf.quants dequantization golden vectors
 ├── tools/dump_ref.c             # CPU-only libllama intermediate tensor & logits dumper
+├── evals/specdec/               # Speculative decoding prompts, scripts and results
 ├── tests/                       # Quant oracle unit tests + 32-token greedy parity tests
-└── examples/                    # ggml_oracle, op_oracle, moe_isolate, tensor_types, matvec_bench, litertlm_vision_dump
+└── examples/                    # ggml_oracle, op_oracle, moe_isolate, tensor_types, matvec_bench, attn_bench, verify_bench, litertlm_vision_dump
 ```
 
 ---
