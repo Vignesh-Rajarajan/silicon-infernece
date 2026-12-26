@@ -15,6 +15,7 @@ use objc2_metal::{
     MTLSize,
 };
 
+use crate::metal::attention::{encode_ring, DecodeBuffers, Heads, RingExtras};
 use crate::config::Inkling2Config;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::metal::buffers::{
@@ -1668,20 +1669,30 @@ impl<'a> MetalModel<'a> {
         vstate: &crate::metal::buffers::MetalVisitState,
         p: &DecodeAttnParams,
     ) {
-        enc.setComputePipelineState(self.dev.pipeline("decode_attention_f32"));
-        unsafe {
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.q), 0, 0);
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.r), 0, 1);
-            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_k), 0, 2);
-            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_v), 0, 3);
-            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_abs_pos), 0, 4);
-            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), layer.attn_rel_bias.offset, 5);
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.sink), 0, 6);
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.gate), 0, 7);
-            enc.setBuffer_offset_atIndex(Some(&*self.scratch.attn_out_heads), 0, 8);
-            set_bytes(enc, p, 9);
-        }
-        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(p.n_heads as usize), size1d(128));
+        let buffers = DecodeBuffers {
+            q: &self.scratch.q,
+            kv_k: &vstate.kv_k,
+            kv_v: &vstate.kv_v,
+            partial: &self.scratch.fa_partial,
+            out: &self.scratch.attn_out_heads,
+        };
+        let extras = RingExtras {
+            r: &self.scratch.r,
+            kv_abs_pos: &vstate.kv_abs_pos,
+            rel_bias: (&self.f32_arena, layer.attn_rel_bias.offset),
+            sink: &self.scratch.sink,
+            gate: &self.scratch.gate,
+            pos: p.pos as usize,
+            sliding_window: if p.is_local != 0 { p.sliding_window as usize } else { 0 },
+            d_rel: p.d_rel as usize,
+            rel_extent: p.rel_extent as usize,
+        };
+        let heads = Heads {
+            n_heads: p.n_heads as usize,
+            n_kv_heads: p.n_kv_heads as usize,
+            head_dim: p.head_dim as usize,
+        };
+        encode_ring(&self.dev, enc, &buffers, &extras, heads, p.n_entries as usize, 1);
     }
 
     fn encode_moe(
@@ -2960,27 +2971,31 @@ impl<'a> MetalModel<'a> {
         p: &PrefillAttnParams,
     ) {
         let ps = &self.prefill_scratch;
-        enc.setComputePipelineState(self.dev.pipeline("prefill_attention_f32"));
-        unsafe {
-            enc.setBuffer_offset_atIndex(Some(&*ps.q), 0, 0);
-            enc.setBuffer_offset_atIndex(Some(&*ps.r), 0, 1);
-            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_k), 0, 2);
-            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_v), 0, 3);
-            enc.setBuffer_offset_atIndex(Some(&*vstate.kv_abs_pos), 0, 4);
-            enc.setBuffer_offset_atIndex(Some(&*self.f32_arena), layer.attn_rel_bias.offset, 5);
-            enc.setBuffer_offset_atIndex(Some(&*ps.sink), 0, 6);
-            enc.setBuffer_offset_atIndex(Some(&*ps.gate), 0, 7);
-            enc.setBuffer_offset_atIndex(Some(&*ps.attn_out_heads), 0, 8);
-            set_bytes(enc, p, 9);
-        }
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize {
-                width: p.n_heads as usize,
-                height: p.t_len as usize,
-                depth: 1,
-            },
-            size1d(128),
-        );
+        let buffers = DecodeBuffers {
+            q: &ps.q,
+            kv_k: &vstate.kv_k,
+            kv_v: &vstate.kv_v,
+            partial: &ps.fa_partial,
+            out: &ps.attn_out_heads,
+        };
+        let extras = RingExtras {
+            r: &ps.r,
+            kv_abs_pos: &vstate.kv_abs_pos,
+            rel_bias: (&self.f32_arena, layer.attn_rel_bias.offset),
+            sink: &ps.sink,
+            gate: &ps.gate,
+            pos: p.pos_start as usize,
+            sliding_window: if p.is_local != 0 { p.sliding_window as usize } else { 0 },
+            d_rel: p.d_rel as usize,
+            rel_extent: p.rel_extent as usize,
+        };
+        let heads = Heads {
+            n_heads: p.n_heads as usize,
+            n_kv_heads: p.n_kv_heads as usize,
+            head_dim: p.head_dim as usize,
+        };
+        let (n_entries, t_len) = (p.n_entries as usize, p.t_len as usize);
+        encode_ring(&self.dev, enc, &buffers, &extras, heads, n_entries, t_len);
     }
 
     fn encode_moe_batch(

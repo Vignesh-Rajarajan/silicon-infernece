@@ -894,8 +894,108 @@ fn test_qwen35_hybrid_deltanet_cpu_metal_parity() {
         let batch_cos = cosine_sim(&last_cpu, &batch_logits);
         assert!(batch_cos > 0.999, "[{spec_tag}] prefill cos={batch_cos:.6}");
         assert_eq!(argmax(&last_cpu), argmax(&batch_logits));
+
+        check_qwen35_rollback(&gpu_model, &prompt);
+        check_qwen35_rewind(&gpu_model, &prompt);
     }
     let _ = std::fs::remove_file(&path);
+}
+
+/// Rewinding to a snapshot and continuing differently must give what a fresh run of the same
+/// tokens gives.
+#[cfg(target_os = "macos")]
+fn check_qwen35_rewind(model: &AnyMetalModel, prompt: &[u32]) {
+    let AnyMetalModel::Qwen35(m) = model else { panic!("qwen35 model") };
+    let mut state = m.new_state_with_max_ctx(32).expect("state");
+    let fresh = |tokens: &[u32]| {
+        let mut plain = m.new_state_with_max_ctx(32).expect("state");
+        m.prefill(prompt, &mut plain);
+        m.prefill(tokens, &mut plain).0
+    };
+
+    m.prefill(prompt, &mut state);
+    m.snapshot(&mut state).expect("snapshot");
+    let first = state.pos;
+    m.prefill(&[7, 8, 9], &mut state);
+    m.snapshot(&mut state).expect("snapshot");
+    let second = state.pos;
+    m.prefill(&[10, 11], &mut state);
+
+    // Back to the newer one, then to the older one, which drops the newer.
+    for (to, common) in [(second, &[7u32, 8, 9][..]), (first, &[][..])] {
+        assert!(state.rewind(to));
+        assert_eq!(state.pos, to);
+        let got = m.prefill(&[12, 13], &mut state).0;
+        let want = fresh(&[common, &[12, 13]].concat());
+        let cos = cosine_sim(&got, &want);
+        assert!(cos > 0.9999, "rewind to {to}: cos={cos:.6}");
+    }
+    assert!(!state.rewind(second), "a snapshot past the rewind must be gone");
+    // Only the latest two are kept, and a reset drops them all.
+    for t in [14u32, 15, 16] {
+        m.prefill(&[t], &mut state);
+        m.snapshot(&mut state).expect("snapshot");
+    }
+    assert_eq!(state.snapshot_positions().count(), 2);
+    state.reset();
+    assert_eq!(state.snapshot_positions().count(), 0);
+}
+
+/// Every row of a journaled batch must match step-by-step decoding, and `rollback(keep)` must
+/// leave the state a fresh run of only the kept tokens would have, for every `keep`.
+#[cfg(target_os = "macos")]
+fn check_qwen35_rollback(model: &AnyMetalModel, prompt: &[u32]) {
+    use objc2_metal::MTLBuffer;
+
+    let AnyMetalModel::Qwen35(m) = model else { panic!("qwen35 model") };
+    let tail = [7u32, 8, 9, 10, 11, 12];
+    let state_of = |buf: &silicon_infer::metal::buffers::MtlBuf| unsafe {
+        std::slice::from_raw_parts(buf.contents().as_ptr() as *const f32, buf.length() / 4).to_vec()
+    };
+    let mut journal = m.new_journal().expect("journal");
+    for keep in 0..=tail.len() {
+        let mut spec = m.new_state_with_max_ctx(32).expect("state");
+        let mut plain = m.new_state_with_max_ctx(32).expect("state");
+        m.prefill(prompt, &mut spec);
+        m.prefill(prompt, &mut plain);
+
+        m.checkpoint(&spec, &mut journal);
+        // Two calls, so the second one records at an offset.
+        let mut rows = m.forward_journaled(&tail[..2], &mut spec, &mut journal);
+        rows.extend(m.forward_journaled(&tail[2..], &mut spec, &mut journal));
+        m.rollback(&mut spec, &mut journal, keep);
+
+        let vocab = rows.len() / tail.len();
+        for (i, &t) in tail[..keep].iter().enumerate() {
+            let step = m.forward_token(t, &mut plain, true).0;
+            let cos = cosine_sim(&rows[i * vocab..(i + 1) * vocab], &step);
+            assert!(cos > 0.999, "keep={keep} row {i}: cos={cos:.6}");
+        }
+        assert_eq!(spec.pos, plain.pos, "keep={keep}");
+        // A reply that stops inside a round rolls back a second time, further.
+        if keep >= 2 {
+            let shorter = keep / 2;
+            m.rollback(&mut spec, &mut journal, shorter);
+            plain = m.new_state_with_max_ctx(32).expect("state");
+            m.prefill(prompt, &mut plain);
+            for &t in &tail[..shorter] {
+                m.forward_token(t, &mut plain, true);
+            }
+            assert_eq!(spec.pos, plain.pos, "keep={keep} then {shorter}");
+        }
+        for l in 0..m.cfg.block_count {
+            for (a, b) in [(&spec.ssm_state[l], &plain.ssm_state[l]), (&spec.conv_state[l], &plain.conv_state[l])] {
+                let (a, b) = (state_of(a), state_of(b));
+                let scale = b.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+                let worst = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+                assert!(worst / scale < 2e-2, "keep={keep} layer {l}: state differs by {}", worst / scale);
+            }
+        }
+        let next_spec = m.forward_token(13, &mut spec, true).0;
+        let next_plain = m.forward_token(13, &mut plain, true).0;
+        let cos = cosine_sim(&next_spec, &next_plain);
+        assert!(cos > 0.999, "keep={keep} next token: cos={cos:.6}");
+    }
 }
 
 #[test]
@@ -1145,7 +1245,7 @@ fn test_gemm_all_24_formats_match_cpu_at_odd_sizes() {
         MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
     };
     use silicon_infer::metal::buffers::{alloc_shared, IqGrids};
-    use silicon_infer::metal::device::{gemm_grid, MetalDevice, GEMM_TG_THREADS};
+    use silicon_infer::metal::device::{gemm_grid, gemm_t8_grid, MetalDevice, GEMM_TG_THREADS};
 
     #[repr(C)]
     struct GemmParams {
@@ -1162,8 +1262,8 @@ fn test_gemm_all_24_formats_match_cpu_at_odd_sizes() {
             IQ4NL, IQ4XS, IQ3XXS, IQ3S, IQ2XXS, IQ2XS, IQ2S, IQ1S, IQ1M,
         ]
     };
-    const T_LENS: [usize; 5] = [2, 17, 32, 33, 64];
-    const N_OUTS: [usize; 5] = [1, 24, 64, 65, 130];
+    const T_LENS: [usize; 9] = [1, 2, 7, 8, 9, 17, 32, 33, 64];
+    const N_OUTS: [usize; 7] = [1, 24, 65, 127, 128, 130, 256];
     const SENTINEL: f32 = 12345.0;
 
     let dev = MetalDevice::new().expect("metal device");
@@ -1178,6 +1278,133 @@ fn test_gemm_all_24_formats_match_cpu_at_odd_sizes() {
             64 => 192,
             _ => 96,
         };
+        let row_bytes = quant::row_byte_len(ty, n_in);
+        let mut worst = 0.0f32;
+        for n_out in N_OUTS {
+            let weights = synth_quant_matrix(ty, n_in, n_out, &mut rng);
+            let w = alloc_shared(&dev.device, weights.len()).unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    weights.as_ptr(),
+                    w.contents().as_ptr() as *mut u8,
+                    weights.len(),
+                );
+            }
+            // Dequantized weights, for the error scale sum |w_i x_i|.
+            let mut dense = vec![0.0f32; n_in * n_out];
+            for (row, out) in dense.chunks_mut(n_in).enumerate() {
+                quant::read_row_f32(ty, &weights, n_in, row, out);
+            }
+            for (t_len, t8) in T_LENS.into_iter().flat_map(|t| [(t, false), (t, true)]) {
+                let xs: Vec<f32> = (0..t_len * n_in).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+                let x = alloc_shared(&dev.device, xs.len() * 4).unwrap();
+                let y_len = t_len * n_out + 256;
+                let y = alloc_shared(&dev.device, y_len * 4).unwrap();
+                let ys = unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        xs.as_ptr(),
+                        x.contents().as_ptr() as *mut f32,
+                        xs.len(),
+                    );
+                    std::slice::from_raw_parts_mut(y.contents().as_ptr() as *mut f32, y_len)
+                };
+                ys.fill(SENTINEL);
+
+                let p = GemmParams {
+                    n_in: n_in as u32,
+                    n_out: n_out as u32,
+                    row_bytes: row_bytes as u32,
+                    t_len: t_len as u32,
+                };
+                let cmd = dev.queue.commandBuffer().unwrap();
+                let enc = cmd.computeCommandEncoder().unwrap();
+                let (pipeline, grid) = if t8 {
+                    (dev.gemm_t8_pipeline(ty), gemm_t8_grid(n_out, t_len))
+                } else {
+                    (dev.gemm_pipeline(ty), gemm_grid(n_out, t_len))
+                };
+                enc.setComputePipelineState(pipeline);
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&*w), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&*x), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(&*y), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(&*grids), 0, 3);
+                    let ptr = NonNull::new_unchecked((&p as *const GemmParams) as *mut c_void);
+                    enc.setBytes_length_atIndex(ptr, std::mem::size_of::<GemmParams>(), 4);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    grid,
+                    objc2_metal::MTLSize { width: GEMM_TG_THREADS, height: 1, depth: 1 },
+                );
+                enc.endEncoding();
+                cmd.commit();
+                cmd.waitUntilCompleted();
+
+                for t in 0..t_len {
+                    let xr = &xs[t * n_in..(t + 1) * n_in];
+                    for r in 0..n_out {
+                        let want = quant::dot_row(ty, &weights[r * row_bytes..(r + 1) * row_bytes], xr);
+                        let scale: f32 = dense[r * n_in..(r + 1) * n_in]
+                            .iter()
+                            .zip(xr)
+                            .map(|(a, b)| (a * b).abs())
+                            .sum();
+                        let got = ys[t * n_out + r];
+                        let rel = (got - want).abs() / scale.max(1e-6);
+                        worst = worst.max(rel);
+                        assert!(
+                            rel < 2e-3,
+                            "{ty:?} t8={t8} n_out={n_out} t_len={t_len} t={t} r={r}: got {got}, want {want}, rel {rel}"
+                        );
+                    }
+                }
+                assert!(
+                    ys[t_len * n_out..].iter().all(|&v| v == SENTINEL),
+                    "{ty:?} t8={t8} n_out={n_out} t_len={t_len}: wrote past the output"
+                );
+            }
+        }
+        println!("gemm {ty:?}: worst |err| / sum|w x| = {worst:.2e}");
+    }
+}
+
+/// The `multivec*_iq2_xxs` kernels against the CPU dot product, at row and token counts that do
+/// not divide their threadgroup tile.
+#[cfg(target_os = "macos")]
+#[test]
+fn test_multivec_iq2_xxs_matches_cpu_at_odd_sizes() {
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+
+    use objc2_metal::{
+        MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    };
+    use silicon_infer::metal::buffers::{alloc_shared, IqGrids};
+    use silicon_infer::metal::device::MetalDevice;
+
+    #[repr(C)]
+    struct GemmParams {
+        n_in: u32,
+        n_out: u32,
+        row_bytes: u32,
+        t_len: u32,
+    }
+
+    const T_LENS: [usize; 8] = [1, 2, 3, 4, 5, 8, 9, 16];
+    const N_OUTS: [usize; 5] = [1, 5, 16, 17, 130];
+    const SENTINEL: f32 = 12345.0;
+
+    let mut dev = MetalDevice::new().expect("metal device");
+    for name in ["multivec4_iq2_xxs", "multivec8_iq2_xxs"] {
+        dev.compile_one(name).unwrap();
+    }
+    let grids = IqGrids::to_metal_buffer(&dev.device).expect("grids");
+    let mut rng = Rng(0x6E33_0001);
+
+    let ty = GgmlType::IQ2XXS;
+    for nt in [2usize, 4, 8] {
+        // Five blocks, so the four block phases are unevenly loaded.
+        let n_in = 1280;
         let row_bytes = quant::row_byte_len(ty, n_in);
         let mut worst = 0.0f32;
         for n_out in N_OUTS {
@@ -1218,7 +1445,7 @@ fn test_gemm_all_24_formats_match_cpu_at_odd_sizes() {
                 };
                 let cmd = dev.queue.commandBuffer().unwrap();
                 let enc = cmd.computeCommandEncoder().unwrap();
-                enc.setComputePipelineState(dev.gemm_pipeline(ty));
+                enc.setComputePipelineState(dev.pipeline(&format!("multivec{nt}_iq2_xxs")));
                 unsafe {
                     enc.setBuffer_offset_atIndex(Some(&*w), 0, 0);
                     enc.setBuffer_offset_atIndex(Some(&*x), 0, 1);
@@ -1228,8 +1455,8 @@ fn test_gemm_all_24_formats_match_cpu_at_odd_sizes() {
                     enc.setBytes_length_atIndex(ptr, std::mem::size_of::<GemmParams>(), 4);
                 }
                 enc.dispatchThreadgroups_threadsPerThreadgroup(
-                    gemm_grid(n_out, t_len),
-                    objc2_metal::MTLSize { width: GEMM_TG_THREADS, height: 1, depth: 1 },
+                    objc2_metal::MTLSize { width: n_out.div_ceil(16), height: t_len.div_ceil(nt), depth: 1 },
+                    objc2_metal::MTLSize { width: 128, height: 1, depth: 1 },
                 );
                 enc.endEncoding();
                 cmd.commit();
@@ -1249,16 +1476,284 @@ fn test_gemm_all_24_formats_match_cpu_at_odd_sizes() {
                         worst = worst.max(rel);
                         assert!(
                             rel < 2e-3,
-                            "{ty:?} n_out={n_out} t_len={t_len} t={t} r={r}: got {got}, want {want}, rel {rel}"
+                            "nt={nt} n_out={n_out} t_len={t_len} t={t} r={r}: got {got}, want {want}, rel {rel}"
                         );
                     }
                 }
                 assert!(
                     ys[t_len * n_out..].iter().all(|&v| v == SENTINEL),
-                    "{ty:?} n_out={n_out} t_len={t_len}: wrote past the output"
+                    "nt={nt} n_out={n_out} t_len={t_len}: wrote past the output"
                 );
             }
         }
-        println!("gemm {ty:?}: worst |err| / sum|w x| = {worst:.2e}");
+        println!("multivec{nt}: worst |err| / sum|w x| = {worst:.2e}");
+    }
+}
+
+/// The `fa_*` decode attention kernels against a plain CPU softmax, at history lengths around
+/// the 128-key block and 64-split boundaries.
+#[cfg(target_os = "macos")]
+mod decode_attention {
+    use objc2::runtime::ProtocolObject;
+    use objc2_metal::{
+        MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    };
+    use silicon_infer::metal::attention::{
+        encode_gqa_chunk, encode_gqa_decode, encode_ring, partial_bytes, DecodeBuffers, Heads, RingExtras,
+    };
+    use silicon_infer::metal::buffers::alloc_shared;
+    use silicon_infer::metal::device::MetalDevice;
+
+    const D_REL: usize = 16;
+    const REL_EXTENT: usize = 512;
+
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn floats(seed: &mut u64, len: usize, scale: f32) -> Vec<f32> {
+        (0..len).map(|_| ((rng(seed) % 20001) as f32 / 10000.0 - 1.0) * scale).collect()
+    }
+
+    /// F16 bits with magnitude in [0.125, 1), and their values.
+    fn halves(seed: &mut u64, len: usize) -> (Vec<u16>, Vec<f32>) {
+        (0..len)
+            .map(|_| {
+                let r = rng(seed);
+                let exp = 12 + (r % 3) as u16;
+                let (sign, mant) = ((r >> 8) as u16 & 1, (r >> 16) as u16 & 0x3ff);
+                let value = (1.0 + mant as f32 / 1024.0) * 2f32.powi(exp as i32 - 15);
+                ((sign << 15) | (exp << 10) | mant, if sign == 1 { -value } else { value })
+            })
+            .unzip()
+    }
+
+    fn buffer<T: Copy>(dev: &MetalDevice, data: &[T]) -> objc2::rc::Retained<ProtocolObject<dyn MTLBuffer>> {
+        let buf = alloc_shared(&dev.device, std::mem::size_of_val(data)).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), buf.contents().as_ptr() as *mut T, data.len())
+        };
+        buf
+    }
+
+    struct Ring {
+        r: Vec<f32>,
+        abs_pos: Vec<u32>,
+        rel: Vec<f32>,
+        sink: Vec<f32>,
+        gate: Vec<f32>,
+        pos: usize,
+        window: usize,
+        queries: usize,
+    }
+
+    /// One head's softmax over `slots`, each with an optional extra score; `sink` adds a
+    /// zero-valued entry.
+    fn reference(q: &[f32], k: &[f32], v: &[f32], slots: &[(usize, f32)], stride: usize, offset: usize, sink: Option<f32>) -> Vec<f32> {
+        let hd = q.len();
+        let scores: Vec<f64> = slots
+            .iter()
+            .map(|&(slot, extra)| {
+                let row = &k[slot * stride + offset..][..hd];
+                let dot: f64 = q.iter().zip(row).map(|(a, b)| *a as f64 * *b as f64).sum();
+                dot / (hd as f64).sqrt() + extra as f64
+            })
+            .collect();
+        let top = scores.iter().copied().chain(sink.map(f64::from)).fold(f64::MIN, f64::max);
+        let mut total = sink.map_or(0.0, |s| (s as f64 - top).exp());
+        let mut acc = vec![0.0f64; hd];
+        for (&(slot, _), score) in slots.iter().zip(&scores) {
+            let p = (score - top).exp();
+            total += p;
+            for (a, x) in acc.iter_mut().zip(&v[slot * stride + offset..][..hd]) {
+                *a += p * *x as f64;
+            }
+        }
+        acc.into_iter().map(|a| (a / total) as f32).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check(dev: &MetalDevice, label: &str, n_heads: usize, n_kv: usize, hd: usize, len: usize, first_key: usize, mut ring: Option<Ring>, seed: &mut u64) {
+        let kv_dim = n_kv * hd;
+        let (k_bits, k) = halves(seed, len * kv_dim);
+        let (v_bits, v) = halves(seed, len * kv_dim);
+        // One unit is one head of one query.
+        let units = n_heads * ring.as_ref().map_or(1, |r| r.queries);
+        let q = floats(seed, units * hd, 1.0);
+        if let Some(ring) = ring.as_mut() {
+            ring.r = floats(seed, units * D_REL, 0.3);
+            ring.rel = floats(seed, REL_EXTENT * D_REL, 0.5);
+            ring.sink = floats(seed, units, 2.0);
+            ring.gate = floats(seed, units * hd, 2.0);
+        }
+
+        let q_buf = buffer(dev, &q);
+        let (k_buf, v_buf) = (buffer(dev, &k_bits), buffer(dev, &v_bits));
+        let partial = alloc_shared(&dev.device, partial_bytes(n_heads, hd, 64)).unwrap();
+        let out = buffer(dev, &vec![f32::NAN; units * hd]);
+        let buffers = DecodeBuffers { q: &q_buf, kv_k: &k_buf, kv_v: &v_buf, partial: &partial, out: &out };
+        let heads = Heads { n_heads, n_kv_heads: n_kv, head_dim: hd };
+
+        let cmd = dev.queue.commandBuffer().unwrap();
+        let enc = cmd.computeCommandEncoder().unwrap();
+        match &ring {
+            None => encode_gqa_decode(dev, &enc, &buffers, heads, first_key, len - first_key),
+            Some(ring) => {
+                let (r, abs_pos, rel) = (buffer(dev, &ring.r), buffer(dev, &ring.abs_pos), buffer(dev, &ring.rel));
+                let (sink, gate) = (buffer(dev, &ring.sink), buffer(dev, &ring.gate));
+                let extras = RingExtras {
+                    r: &r,
+                    kv_abs_pos: &abs_pos,
+                    rel_bias: (&rel, 0),
+                    sink: &sink,
+                    gate: &gate,
+                    pos: ring.pos,
+                    sliding_window: ring.window,
+                    d_rel: D_REL,
+                    rel_extent: REL_EXTENT,
+                };
+                encode_ring(dev, &enc, &buffers, &extras, heads, len, ring.queries);
+            }
+        }
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        let got = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, units * hd) };
+
+        for h in 0..units {
+            let offset = ((h % n_heads) * n_kv / n_heads) * hd;
+            let want = match &ring {
+                None => {
+                    let slots: Vec<(usize, f32)> = (first_key..len).map(|s| (s, 0.0)).collect();
+                    reference(&q[h * hd..][..hd], &k, &v, &slots, kv_dim, offset, None)
+                }
+                Some(ring) => {
+                    let slots: Vec<(usize, f32)> = (0..len)
+                        .filter_map(|slot| {
+                            let (cur, abs) = (ring.pos + h / n_heads, ring.abs_pos[slot] as usize);
+                            if abs > cur || (ring.window > 0 && cur - abs >= ring.window) {
+                                return None;
+                            }
+                            let dist = cur - abs;
+                            let bias = if dist < REL_EXTENT {
+                                (0..D_REL).map(|d| ring.r[h * D_REL + d] * ring.rel[dist * D_REL + d]).sum()
+                            } else {
+                                0.0
+                            };
+                            Some((slot, bias))
+                        })
+                        .collect();
+                    let mut want = reference(&q[h * hd..][..hd], &k, &v, &slots, kv_dim, offset, Some(ring.sink[h]));
+                    for (d, x) in want.iter_mut().enumerate() {
+                        *x /= 1.0 + (-ring.gate[h * hd + d]).exp();
+                    }
+                    want
+                }
+            };
+            let scale = want.iter().fold(1e-3f32, |m, x| m.max(x.abs()));
+            for (d, (a, b)) in got[h * hd..][..hd].iter().zip(&want).enumerate() {
+                assert!((a - b).abs() <= 2e-3 * scale, "{label} len={len} hd={hd} head={h} dim={d}: metal {a} cpu {b}");
+            }
+        }
+    }
+
+    /// The tiled chunk kernel: causal, sliding-window and bidirectional masks. One late key is
+    /// scored far above the rest for head 0, so its accumulators have to be rescaled mid-history.
+    #[allow(clippy::too_many_arguments)]
+    fn check_chunk(dev: &MetalDevice, n_heads: usize, n_kv: usize, hd: usize, len: usize, t_len: usize, window: usize, bidirectional: bool, seed: &mut u64) {
+        let kv_dim = n_kv * hd;
+        let (mut k_bits, mut k) = halves(seed, len * kv_dim);
+        let (v_bits, v) = halves(seed, len * kv_dim);
+        let q = floats(seed, t_len * n_heads * hd, 6.0);
+        let spike = len - len.min(3);
+        for d in 0..hd {
+            let positive = q[d] >= 0.0;
+            k_bits[spike * kv_dim + d] = if positive { 0x3b00 } else { 0xbb00 }; // +-0.875
+            k[spike * kv_dim + d] = if positive { 0.875 } else { -0.875 };
+        }
+        let q_buf = buffer(dev, &q);
+        let (k_buf, v_buf) = (buffer(dev, &k_bits), buffer(dev, &v_bits));
+        let out = buffer(dev, &vec![f32::NAN; t_len * n_heads * hd]);
+        let heads = Heads { n_heads, n_kv_heads: n_kv, head_dim: hd };
+        let start = len - t_len;
+        let total = if bidirectional { len } else { 0 };
+
+        let cmd = dev.queue.commandBuffer().unwrap();
+        let enc = cmd.computeCommandEncoder().unwrap();
+        encode_gqa_chunk(dev, &enc, [&q_buf, &k_buf, &v_buf, &out], heads, start, t_len, window, total);
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        let got = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, t_len * n_heads * hd) };
+
+        for t in 0..t_len {
+            let seq = if bidirectional { len } else { start + t + 1 };
+            let lo = if window > 0 && seq > window { seq - window } else { 0 };
+            let slots: Vec<(usize, f32)> = (lo..seq).map(|s| (s, 0.0)).collect();
+            for h in 0..n_heads {
+                let at = (t * n_heads + h) * hd;
+                let want = reference(&q[at..][..hd], &k, &v, &slots, kv_dim, (h * n_kv / n_heads) * hd, None);
+                let scale = want.iter().fold(1e-3f32, |m, x| m.max(x.abs()));
+                for (d, (a, b)) in got[at..][..hd].iter().zip(&want).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 2e-3 * scale,
+                        "chunk len={len} t_len={t_len} window={window} bidi={bidirectional} hd={hd} t={t} head={h} dim={d}: metal {a} cpu {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_tiled_chunk_attention_matches_cpu() {
+        let dev = MetalDevice::new().expect("metal");
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for (len, t_len) in [(2usize, 2usize), (7, 3), (8, 8), (9, 9), (63, 17), (64, 64), (65, 64), (129, 8), (1001, 64), (8193, 5)] {
+            for hd in [128usize, 256] {
+                check_chunk(&dev, 4, 2, hd, len, t_len, 0, false, &mut seed);
+                check_chunk(&dev, 2, 1, hd, len, t_len, (len / 3).max(1), false, &mut seed);
+                check_chunk(&dev, 2, 1, hd, len, t_len, 0, true, &mut seed);
+            }
+        }
+    }
+
+    #[test]
+    fn test_block_decode_attention_matches_cpu() {
+        let dev = MetalDevice::new().expect("metal");
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let ring = |len: usize, pos: usize, window: usize| {
+            // Slot `pos % len` holds the newest entry, as in a wrapped ring.
+            let abs_pos = (0..len).map(|slot| (pos - (pos % len + len - slot) % len) as u32).collect();
+            Ring { r: vec![], abs_pos, rel: vec![], sink: vec![], gate: vec![], pos, window, queries: 1 }
+        };
+        for len in [1usize, 2, 127, 128, 129, 1000, 8193] {
+            check(&dev, "gqa", 4, 2, 128, len, 0, None, &mut seed);
+            check(&dev, "gqa", 4, 2, 256, len, 0, None, &mut seed);
+            // Sliding window: only the newest 100 positions.
+            check(&dev, "gqa window", 2, 1, 128, len, len.saturating_sub(100), None, &mut seed);
+            // head_dim not a multiple of 4.
+            check(&dev, "gqa odd", 2, 2, 6, len, 0, None, &mut seed);
+            check(&dev, "ring global", 6, 2, 128, len, 0, Some(ring(len, len - 1, 0)), &mut seed);
+            check(&dev, "ring wrapped", 6, 2, 128, len, 0, Some(ring(len, 3 * len + len / 2, 0)), &mut seed);
+            check(&dev, "ring local", 6, 2, 128, len, 0, Some(ring(len, 3 * len + len / 2, (len / 3).max(1))), &mut seed);
+        }
+        // Prefill: a chunk of queries whose newest entries are invisible to the earlier ones.
+        for len in [64usize, 129, 1000, 3000] {
+            for window in [0, len / 2 + 1] {
+                let queries = len.min(17);
+                let mut chunk = ring(len, 3 * len + len / 2, window);
+                chunk.pos -= queries - 1;
+                chunk.queries = queries;
+                check(&dev, "ring prefill", 6, 2, 128, len, 0, Some(chunk), &mut seed);
+            }
+        }
+        // Several blocks per split with idle threads: the case that needs the barrier between blocks.
+        for len in [8193usize, 20000] {
+            check(&dev, "gqa small head", 2, 2, 8, len, 0, None, &mut seed);
+            check(&dev, "ring small head", 2, 2, 32, len, 0, Some(ring(len, len - 1, 0)), &mut seed);
+        }
     }
 }

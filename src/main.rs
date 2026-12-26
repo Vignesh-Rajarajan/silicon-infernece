@@ -31,8 +31,11 @@ use silicon_infer::tokenizer::Tokenizer;
 
 #[cfg(target_os = "macos")]
 use silicon_infer::metal::{
-    percentiles, AnyMetalModel, CachePlan, MetalSession, MetalTokenStats, M2_PEAK_BW_GBS,
+    percentiles, AnyMetalModel, CachePlan, DraftFiles, MetalTokenStats, Session, SpecOptions,
+    SpecSession, M2_PEAK_BW_GBS,
 };
+#[cfg(target_os = "macos")]
+use silicon_infer::speculative::SpecStats;
 #[cfg(target_os = "macos")]
 use silicon_infer::repl::{inkling_tail, Conversation, Phase, ReplInput, TurnPrompt};
 #[cfg(target_os = "macos")]
@@ -62,6 +65,8 @@ struct Cli {
     prompt: String,
     system_prompt: Option<String>,
     backend: Backend,
+    /// `--backend`, the env var or the config file chose `backend`.
+    backend_explicit: bool,
     ctx_size: usize,
     peak_bw_gbs: f64,
     check: bool,
@@ -94,6 +99,10 @@ struct Cli {
     options: Vec<String>,
     prompt_explicit: bool,
     image: Option<PathBuf>,
+    draft_model: Option<PathBuf>,
+    draft_tokens: usize,
+    draft_adaptive: bool,
+    draft_ngram: Option<usize>,
     /// `--temp` was given on the command line.
     temp_flag: bool,
 }
@@ -109,7 +118,7 @@ fn print_usage() {
          \x20 -c, --config <path>       Path to JSON config file (or $SILICON_INFER_CONFIG)\n\
          \x20 -m, --model <path>        GGUF model path (required via flag, $SILICON_INFER_MODEL, or config)\n\
          \x20 -p, --prompt <text>       Input prompt (default: \"The capital of France is\")\n\
-         \x20     --backend <cpu|metal> Execution backend ($SILICON_INFER_BACKEND; default: cpu, or metal for --repl/--serve)\n\
+         \x20     --backend <cpu|metal> Execution backend ($SILICON_INFER_BACKEND; default: cpu; metal for --repl, --serve and decision models on macOS)\n\
          \x20     --ctx-size <N>        Global KV cache context length ($SILICON_INFER_CTX_SIZE; default: 4096)\n\
          \x20     --peak-bw <GB/s>      Peak memory bandwidth for --bench % reporting ($SILICON_INFER_PEAK_BW_GBS; default: 100)\n\
          \x20     --check               Side-by-side CPU vs Metal parity check (every visit + 32 greedy tok)\n\
@@ -142,6 +151,12 @@ fn print_usage() {
          \x20     --options <A,B,C>     Option labels or codes to score (comma-separated)\n\
          \x20     --json                Emit decision result as JSON\n\
          \x20     --image <path>        Optional screenshot / image for Gemma 4 `.litertlm` vision\n\
+         \x20     --draft-model <path>  Speculative decoding (Metal, qwen35 only; also --serve and --repl)\n\
+         \x20     --draft-tokens <k>    Draft tokens per round, 0..15 (default: 7; 0 is the baseline)\n\
+         \x20     --no-draft-adaptive   Always draft --draft-tokens (default: fewer, or none, while the\n\
+         \x20                           draft is often wrong)\n\
+         \x20     --draft-ngram <n>     Draft by copying what followed the last n tokens before (try 6);\n\
+         \x20                           needs --draft-tokens >= 3 (7 is best), with or without --draft-model\n\
          \x20 -h, --help                Show this help"
     );
 }
@@ -234,6 +249,10 @@ fn parse_cli() -> Cli {
     let mut options: Vec<String> = Vec::new();
     let mut prompt_explicit = false;
     let mut image: Option<PathBuf> = None;
+    let mut draft_model: Option<PathBuf> = None;
+    let mut draft_tokens = 7usize;
+    let mut draft_adaptive = true;
+    let mut draft_ngram = None;
     let mut temp_flag = false;
 
     let mut i = 1;
@@ -411,6 +430,34 @@ fn parse_cli() -> Cli {
                 json = true;
                 i += 1;
             }
+            "--draft-model" if i + 1 < args.len() => {
+                draft_model = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--draft-adaptive" | "--no-draft-adaptive" => {
+                draft_adaptive = args[i] == "--draft-adaptive";
+                i += 1;
+            }
+            "--draft-ngram" if i + 1 < args.len() => {
+                draft_ngram = match args[i + 1].parse() {
+                    Ok(n) if n > 0 => Some(n),
+                    _ => {
+                        eprintln!("--draft-ngram must be at least 1, got {}", args[i + 1]);
+                        process::exit(1);
+                    }
+                };
+                i += 2;
+            }
+            "--draft-tokens" if i + 1 < args.len() => {
+                draft_tokens = match args[i + 1].parse() {
+                    Ok(k) if k <= 15 => k,
+                    _ => {
+                        eprintln!("--draft-tokens must be 0..=15, got {}", args[i + 1]);
+                        process::exit(1);
+                    }
+                };
+                i += 2;
+            }
             "--image" if i + 1 < args.len() => {
                 image = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -494,6 +541,7 @@ fn parse_cli() -> Cli {
         prompt: prompt.unwrap_or_else(|| "The capital of France is".to_string()),
         system_prompt,
         backend,
+        backend_explicit: backend_opt.is_some(),
         ctx_size,
         peak_bw_gbs,
         check,
@@ -526,6 +574,10 @@ fn parse_cli() -> Cli {
         options,
         prompt_explicit,
         image,
+        draft_model,
+        draft_tokens,
+        draft_adaptive,
+        draft_ngram,
         temp_flag,
     }
 }
@@ -1276,6 +1328,20 @@ fn run_metal(
         } else if let (AnyMetalModel::Qwen35(m), silicon_infer::metal::AnyMetalState::Qwen35(st)) =
             (&model, &mut state)
         {
+            // A 64-token chunk at the current position, so attention sees the prompt's history.
+            let chunk: Vec<u32> = history.iter().copied().cycle().take(64).collect();
+            if st.pos + chunk.len() < st.max_ctx {
+                let rows = m.profile_chunk(&chunk, st);
+                let total_ms: f64 = rows.iter().map(|r| r.1).sum();
+                eprintln!(
+                    "\n=== Metal Per-Stage GPU Profile (64-token prefill chunk at pos {}, qwen35) ===",
+                    st.pos - chunk.len()
+                );
+                for (name, ms) in &rows {
+                    eprintln!("{:26} | {:>9.2} | {:>5.1}%", name, ms, ms / total_ms * 100.0);
+                }
+                eprintln!("{:26} | {:>9.2} | ({:.1} tok/s)", "TOTAL", total_ms, 64_000.0 / total_ms);
+            }
             let rows = m.profile_token(*history.last().unwrap(), st);
             let total_ms: f64 = rows.iter().map(|r| r.1).sum();
             let total_b: u64 = rows.iter().map(|r| r.2).sum();
@@ -1310,10 +1376,12 @@ fn run_metal_repl(
 ) {
     let t0 = Instant::now();
     let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
-    let state = model
-        .new_state_with_max_ctx(cli.ctx_size)
-        .expect("MetalState alloc failed");
-    let mut session = MetalSession::new(state);
+    let options = spec_options(cli);
+    let draft_files = open_draft(&options, gguf);
+    let draft = load_draft(&draft_files);
+    let mut session = Session::new(&model, draft.as_ref(), &options, cli.ctx_size)
+        .unwrap_or_else(|e| fail("session", e));
+    session.warm_up();
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut tmpl = ChatTemplate::from_gguf(gguf).ok();
@@ -1342,6 +1410,9 @@ fn run_metal_repl(
         session.max_ctx(),
         effort.as_ref().map_or_else(|| "default".to_string(), ToString::to_string),
     );
+    if let Some(path) = &options.draft_model {
+        eprintln!("Speculative decoding with draft {}", path.display());
+    }
     eprintln!("Commands: /clear (reset KV), /thinking (toggle thinking), /effort <f|level>, /exit");
 
     let stdin = io::stdin();
@@ -1452,13 +1523,12 @@ fn run_metal_repl(
         }
         if let Some(plan) = plan {
             session.apply(plan);
-            if plan == CachePlan::Restart {
-                history.clear();
-            }
+            // What follows `reused` is about to be fed again.
+            history.truncate(plan.reused());
         }
 
         let tp0 = Instant::now();
-        let (mut last_logits, prefill_stats) = session.prefill(&model, &turn_ids);
+        let (last_logits, prefill_stats) = session.prefill(&turn_ids);
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
         history.extend_from_slice(&turn_ids);
 
@@ -1468,26 +1538,13 @@ fn run_metal_repl(
         }
 
         let td0 = Instant::now();
-        let params = DecodeParams {
-            sampler: &mut sampler,
-            stop: &stop,
-            max_tokens: cli.max_tokens,
-            stop_check: StopCheck::AfterEmit,
-            stop_text: StopText::Pieces,
-        };
-        let Ok(run) = generate(
-            params,
-            &mut last_logits,
+        let (run, spec_stats) = session.generate(
+            &mut sampler,
+            &stop,
+            cli.max_tokens,
+            last_logits,
             &mut history,
             |ids| tok.decode(ids),
-            |id, logits| {
-                if session.pos() + 1 >= session.max_ctx() {
-                    eprintln!("\n[context limit reached mid-turn — run /clear]");
-                    return Ok::<_, Infallible>(Forward::ContextFull);
-                }
-                *logits = session.forward(&model, id).0;
-                Ok(Forward::Done)
-            },
             |_, piece| {
                 let _ = formatter.push(piece, &mut stdout);
                 ControlFlow::Continue(())
@@ -1495,6 +1552,9 @@ fn run_metal_repl(
         );
         let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
         let _ = formatter.finish(&mut stdout);
+        if run.finish == FinishReason::ContextFull {
+            eprintln!("\n[context limit reached mid-turn — run /clear]");
+        }
         if run.finish == FinishReason::Length {
             eprintln!("[reply cut off at {} tokens; raise --max-tokens]", cli.max_tokens);
         }
@@ -1519,7 +1579,7 @@ fn run_metal_repl(
             0.0
         };
         eprintln!(
-            "[turn {} | prefill: {} tok, {:.1} ms gpu ({:.1} tok/s), {:.1} ms wall | decode: {} tok ({:.2} tok/s) | ctx: {}/{}]",
+            "[turn {} | prefill: {} tok, {:.1} ms gpu ({:.1} tok/s), {:.1} ms wall | decode: {} tok ({:.2} tok/s){} | ctx: {}/{}]",
             turns,
             turn_ids.len(),
             prefill_stats.gpu_ms,
@@ -1527,10 +1587,115 @@ fn run_metal_repl(
             prefill_ms,
             run.ids.len(),
             decode_tok_s,
+            spec_stats.as_ref().map(SpecStats::summary).unwrap_or_default(),
             session.pos(),
             session.max_ctx(),
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+fn fail(what: &str, e: io::Error) -> ! {
+    eprintln!("error: {what}: {e}");
+    process::exit(1);
+}
+
+#[cfg(target_os = "macos")]
+fn spec_options(cli: &Cli) -> SpecOptions {
+    SpecOptions {
+        draft_model: cli.draft_model.clone(),
+        k: cli.draft_tokens,
+        adaptive: cli.draft_adaptive,
+        ngram: cli.draft_ngram,
+    }
+}
+
+/// Opened before any model loads, so that a wrong draft fails at once.
+#[cfg(target_os = "macos")]
+fn open_draft(options: &SpecOptions, target: &GgufFile) -> Option<DraftFiles> {
+    let path = options.draft_model.as_deref()?;
+    Some(DraftFiles::open(path, target).unwrap_or_else(|e| fail("draft", e)))
+}
+
+#[cfg(target_os = "macos")]
+fn load_draft(files: &Option<DraftFiles>) -> Option<AnyMetalModel<'_>> {
+    Some(files.as_ref()?.load().unwrap_or_else(|e| fail("draft", e)))
+}
+
+/// Single-shot speculative decoding: `cli.model_path` is the target, `--draft-model` the draft.
+#[cfg(target_os = "macos")]
+fn run_metal_speculative(
+    cli: &Cli,
+    cfg: &ModelConfig,
+    gguf: &GgufFile,
+    mmap: &MmapFile,
+    tok: &Tokenizer,
+    rendered_prompt: &str,
+) {
+    let options = spec_options(cli);
+    let draft_files = open_draft(&options, gguf);
+    let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).unwrap_or_else(|e| fail("target", e));
+    let draft = load_draft(&draft_files);
+    let mut session = SpecSession::new(&model, draft.as_ref(), &options, cli.ctx_size)
+        .unwrap_or_else(|e| fail("session", e));
+
+    let prompt_ids = tok.encode_prompt(rendered_prompt, true);
+    assert!(!prompt_ids.is_empty(), "prompt encoded to 0 tokens");
+    require_fits_context(prompt_ids.len(), session.max_ctx());
+    let (logits, _) = session.prefill(&prompt_ids);
+
+    let stop = StopCriteria::default_for_tokenizer(tok, cli.stop_strings.clone());
+    let mut formatter = ChatStreamFormatter::new(cli.hide_thinking, cli.raw_tags);
+    let mut stdout = io::stdout();
+    if cli.chat && ends_in_open_think(rendered_prompt) {
+        let _ = formatter.start_in_thinking(&mut stdout);
+    } else if !cli.chat {
+        print!("{}", cli.prompt);
+    }
+    let started = Instant::now();
+    let (run, stats) = session.generate(
+        &mut build_sampler(cli),
+        &stop,
+        cli.max_tokens,
+        &logits,
+        |ids| tok.decode(ids),
+        |_, piece| {
+            if cli.chat {
+                let _ = formatter.push(piece, &mut stdout);
+            } else {
+                let _ = write!(stdout, "{piece}");
+                let _ = stdout.flush();
+            }
+            ControlFlow::Continue(())
+        },
+    );
+    let secs = started.elapsed().as_secs_f64();
+    if cli.chat {
+        let _ = formatter.finish(&mut stdout);
+    } else {
+        println!();
+    }
+    if run.finish == FinishReason::ContextFull {
+        report_context_full(session.max_ctx());
+    }
+    eprintln!(
+        "\n[speculative k={}{}] {} tok in {:.1} s ({:.2} tok/s) | accepted {}/{} ({:.0}%, n-gram {}/{}) over {} rounds | draft {:.1} s, checkpoint {:.1} s, verify {:.1} s, rollback {:.1} s",
+        cli.draft_tokens,
+        if cli.draft_adaptive { " adaptive" } else { "" },
+        run.ids.len(),
+        secs,
+        run.ids.len() as f64 / secs,
+        stats.accepted,
+        stats.drafted,
+        100.0 * stats.acceptance_rate(),
+        stats.ngram_accepted,
+        stats.ngram_drafted,
+        stats.rounds,
+        stats.draft_ms / 1000.0,
+        stats.checkpoint_ms / 1000.0,
+        stats.verify_ms / 1000.0,
+        stats.rollback_ms / 1000.0,
+    );
 }
 
 /// A prompt may fill the context exactly, but not exceed it.
@@ -1568,7 +1733,7 @@ fn resolve_mode(cli: &Cli, kind: ModelKind) -> Mode {
 }
 
 fn main() {
-    let cli = parse_cli();
+    let mut cli = parse_cli();
 
     match (&cli.state, &cli.question) {
         (Some(_), None) => eprintln!("warning: --state without --question does not form a structured decision"),
@@ -1646,7 +1811,21 @@ fn main() {
         process::exit(1);
     }
 
+    // A decision read is one dense pass over the whole prompt: minutes on the CPU, seconds on Metal.
+    if cfg!(target_os = "macos") && !cli.backend_explicit && !cli.raw && cfg.is_decision() {
+        cli.backend = Backend::Metal;
+    }
     let mode = resolve_mode(&cli, ModelKind::Gguf { decision: cfg.is_decision() });
+    let speculative = cli.draft_model.is_some() || cli.draft_ngram.is_some();
+    if speculative
+        && !matches!(
+            (cli.backend, &mode),
+            (Backend::Metal, Mode::Generate { .. } | Mode::Serve | Mode::Repl { .. })
+        )
+    {
+        eprintln!("error: --draft-model and --draft-ngram work only for generation, --serve and --repl with --backend metal");
+        process::exit(1);
+    }
     match (cli.backend, mode) {
         #[cfg(target_os = "macos")]
         (Backend::Metal, Mode::Serve) => {
@@ -1663,6 +1842,7 @@ fn main() {
                 default_min_p: cli.min_p,
                 default_rep_penalty: cli.rep_penalty,
                 default_seed: cli.seed,
+                spec: spec_options(&cli),
             };
             run_metal_server(&srv_cfg, &cfg, &gguf, &mmap, &tok);
         }
@@ -1702,6 +1882,10 @@ fn main() {
             } else {
                 run_metal_check(&cli, &cfg, &gguf, &mmap, &tok, &rendered_prompt);
             }
+        }
+        #[cfg(target_os = "macos")]
+        (Backend::Metal, Mode::Generate { .. }) if speculative => {
+            run_metal_speculative(&cli, &cfg, &gguf, &mmap, &tok, &render_prompt(&cli, &gguf))
         }
         #[cfg(target_os = "macos")]
         (Backend::Metal, Mode::Generate { .. }) => {

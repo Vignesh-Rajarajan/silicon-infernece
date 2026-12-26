@@ -357,6 +357,8 @@ pub struct MetalScratch {
     pub sink: MtlBuf,
     pub dyn_k: MtlBuf,
     pub dyn_v: MtlBuf,
+    /// Per-split results of the decode attention block pass.
+    pub fa_partial: MtlBuf,
     pub attn_out_heads: MtlBuf,
     pub attn_proj: MtlBuf,
     pub attn_conv_out: MtlBuf,
@@ -419,6 +421,7 @@ impl MetalScratch {
             sink: f32_buf(n_heads)?,
             dyn_k: f32_buf(dyn_len)?,
             dyn_v: f32_buf(dyn_len)?,
+            fa_partial: alloc_shared(device, crate::metal::attention::partial_bytes(n_heads, cfg.head_dim, 1))?,
             attn_out_heads: f32_buf(q_dim)?,
             attn_proj: f32_buf(d)?,
             attn_conv_out: f32_buf(d)?,
@@ -496,6 +499,8 @@ pub struct MetalPrefillScratch {
     pub sink: MtlBuf,
     pub dyn_k: MtlBuf,
     pub dyn_v: MtlBuf,
+    /// Per-split results of the attention block pass.
+    pub fa_partial: MtlBuf,
     pub attn_out_heads: MtlBuf,
     pub attn_proj: MtlBuf,
     pub attn_conv_out: MtlBuf,
@@ -560,6 +565,7 @@ impl MetalPrefillScratch {
             sink: f32_buf(t * n_heads)?,
             dyn_k: f32_buf(t * dyn_len)?,
             dyn_v: f32_buf(t * dyn_len)?,
+            fa_partial: alloc_shared(device, crate::metal::attention::partial_bytes(n_heads, cfg.head_dim, t))?,
             attn_out_heads: f32_buf(t * q_dim)?,
             attn_proj: f32_buf(t * d)?,
             attn_conv_out: f32_buf(t * d)?,

@@ -111,6 +111,14 @@ cargo run --release -- --repl
 
 REPL slash commands: `/clear` (reset KV cache), `/thinking` (toggle thinking display), `/effort <f|level>`, `/exit`. If a reply stops at `--max-tokens` or the context limit, the REPL says so.
 
+#### Speculative decoding (Metal, qwen35)
+
+```sh
+silicon-infer -m <target.gguf> --draft-model <small.gguf> --backend metal --repl
+```
+
+`--draft-model` works for one-off prompts, `--repl` and `--serve`. A small model drafts up to 7 tokens and the target checks them in one pass, fewer or none while the draft is often wrong (`--no-draft-adaptive` to always draft). On an M2 with Qwen3.8-27B and a Qwen3.5-0.8B draft it was about 2.3x faster on code and no faster on factual or creative text.
+
 #### OpenAI-compatible HTTP server (`--serve`)
 Starts a zero-dependency local server with SSE streaming, `reasoning_content` separation, and exact token-prefix KV cache reuse:
 
@@ -166,7 +174,7 @@ cargo run --release -- --backend cpu --emu --greedy -n 32 "The capital of France
 ```
 
 #### Single-pass decision scoring (`--decide`)
-Auto-enabled for decision checkpoints (e.g. `NVIDIA-Nemotron-3.5-Decision-8B`) unless `--raw` is passed:
+Auto-enabled for decision checkpoints (e.g. `NVIDIA-Nemotron-3.5-Decision-8B`) unless `--raw` is passed. On macOS these models run on Metal by default; pass `--backend cpu` to override:
 
 ```bash
 cargo run --release -- \

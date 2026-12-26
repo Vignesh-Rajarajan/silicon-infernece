@@ -91,7 +91,16 @@ impl Sampler {
         {
             return argmax_lowest_tie(logits);
         }
+        let cands = self.distribution(logits, recent_tokens);
+        if self.greedy || self.temp <= 0.0 {
+            return cands[0].0;
+        }
+        self.draw(&cands)
+    }
 
+    /// The `(token, weight)` candidates `sample` draws from, after every filter. Weights need not
+    /// sum to 1. Greedy sampling has one candidate.
+    pub fn distribution(&self, logits: &[f32], recent_tokens: &[u32]) -> Vec<(u32, f32)> {
         // Apply repetition penalty if enabled.
         let mut work = logits.to_vec();
         if (self.rep_penalty - 1.0).abs() >= 1e-7 && !recent_tokens.is_empty() {
@@ -113,7 +122,7 @@ impl Sampler {
         }
 
         if self.greedy || self.temp <= 0.0 {
-            return argmax_lowest_tie(&work);
+            return vec![(argmax_lowest_tie(&work), 1.0)];
         }
 
         // Build candidate list `(token_id, scaled_logit)`.
@@ -174,11 +183,15 @@ impl Sampler {
             cands.truncate(keep);
         }
 
-        // Categorical draw from the renormalized surviving distribution.
+        cands
+    }
+
+    /// Draws from weighted candidates; consumes one random number.
+    pub fn draw(&mut self, cands: &[(u32, f32)]) -> u32 {
         let total: f32 = cands.iter().map(|&(_, p)| p).sum();
         let target = self.rng.next_f32() * total;
         let mut acc = 0.0f32;
-        for &(id, p) in &cands {
+        for &(id, p) in cands {
             acc += p;
             if target < acc {
                 return id;

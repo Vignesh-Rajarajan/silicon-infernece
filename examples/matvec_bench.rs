@@ -2,6 +2,9 @@
 //!
 //! `cargo run --release --example matvec_bench [TYPE|deltanet]`
 //! `cargo run --release --example matvec_bench gemm [TYPE]` (batched prefill `gemm_*` kernels)
+//! `cargo run --release --example matvec_bench verify [TYPE]` (`gemm_*` vs `matvec_*` at the small
+//! batch sizes speculative verification uses, Qwen3.8-27B shapes)
+//! `cargo run --release --example matvec_bench multivec` (`multivec{2,4,8}_iq2_xxs` vs `gemm_iq2_xxs`)
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -13,7 +16,7 @@ use objc2_metal::{
 };
 use silicon_infer::gguf::GgmlType;
 use silicon_infer::metal::buffers::{alloc_shared, IqGrids};
-use silicon_infer::metal::device::{gemm_grid, MetalDevice, GEMM_TG_THREADS};
+use silicon_infer::metal::device::{gemm_grid, gemm_t8_grid, MetalDevice, GEMM_TG_THREADS};
 use silicon_infer::quant;
 
 #[repr(C)]
@@ -30,10 +33,17 @@ fn size1d(x: usize) -> MTLSize {
 
 fn main() {
     let filter = std::env::args().nth(1);
-    let dev = MetalDevice::new().expect("metal");
+    let mut dev = MetalDevice::new().expect("metal");
+    for name in ["multivec4_iq2_xxs", "multivec8_iq2_xxs"] {
+        dev.compile_one(name).expect("multivec pipeline");
+    }
     let grids = IqGrids::to_metal_buffer(&dev.device).unwrap();
-    if filter.as_deref() == Some("gemm") {
-        bench_gemm(&dev, &grids, std::env::args().nth(2));
+    if filter.as_deref() == Some("multivec") {
+        bench_multivec(&dev, &grids);
+        return;
+    }
+    if let Some(mode @ ("gemm" | "verify")) = filter.as_deref() {
+        bench_gemm(&dev, &grids, std::env::args().nth(2), mode == "verify");
         return;
     }
     let types = [
@@ -196,7 +206,12 @@ struct GemmParams {
 }
 
 /// Dense `gemm_*` prefill kernels at the `(n_in, n_out)` shapes of the supported models.
-fn bench_gemm(dev: &MetalDevice, grids: &ProtocolObject<dyn MTLBuffer>, only: Option<String>) {
+fn bench_gemm(
+    dev: &MetalDevice,
+    grids: &ProtocolObject<dyn MTLBuffer>,
+    only: Option<String>,
+    verify: bool,
+) {
     use GgmlType::*;
     // Nemotron 8B, Qwen3.8-27B and Inkling-2-Mini (d = 2304 attention) projections.
     const NEMO: &[(usize, usize)] = &[(4096, 14336), (14336, 4096), (4096, 1024)];
@@ -216,9 +231,22 @@ fn bench_gemm(dev: &MetalDevice, grids: &ProtocolObject<dyn MTLBuffer>, only: Op
         (IQ3XXS, [QWEN, INKL].concat()),
         (IQ3S, QWEN.to_vec()),
     ];
-    let ts = [8usize, 18, 32, 64];
+    let verify_cases: Vec<(GgmlType, Vec<(usize, usize)>)> = vec![
+        (IQ2XXS, QWEN.to_vec()),
+        (IQ2S, QWEN.to_vec()),
+        (IQ3XXS, QWEN.to_vec()),
+        (IQ1S, QWEN.to_vec()),
+        (IQ2XS, QWEN.to_vec()),
+        (Q4K, vec![(5120, 248320)]),
+    ];
+    let cases = if verify { verify_cases } else { cases.to_vec() };
+    let ts: &[usize] = if verify { &[1, 3, 5, 7, 8, 9, 16] } else { &[8, 18, 32, 64] };
+    let max_t = *ts.iter().max().unwrap();
     print!("{:>8} {:>12}", "type", "shape");
-    for t in ts {
+    if verify {
+        print!(" {:>9}", "matvec ms");
+    }
+    for &t in ts {
         print!(" {:>14}", format!("T={t} ms/GF"));
     }
     println!();
@@ -237,21 +265,32 @@ fn bench_gemm(dev: &MetalDevice, grids: &ProtocolObject<dyn MTLBuffer>, only: Op
             let row_bytes = quant::row_byte_len(ty, n_in);
             let w_len = row_bytes * n_out;
             let w = alloc_shared(&dev.device, w_len).unwrap();
-            let x = alloc_shared(&dev.device, 64 * n_in * 4).unwrap();
-            let y = alloc_shared(&dev.device, 64 * n_out * 4).unwrap();
+            let x = alloc_shared(&dev.device, max_t * n_in * 4).unwrap();
+            let y = alloc_shared(&dev.device, max_t * n_out * 4).unwrap();
             unsafe {
                 // Random weight bytes so grid lookups do not all hit one cache line.
                 let ws = std::slice::from_raw_parts_mut(w.contents().as_ptr() as *mut u8, w_len);
                 for c in ws.chunks_mut(8) {
                     c.copy_from_slice(&rand().to_le_bytes()[..c.len()]);
                 }
-                let xs = std::slice::from_raw_parts_mut(x.contents().as_ptr() as *mut f32, 64 * n_in);
+                let xs = std::slice::from_raw_parts_mut(x.contents().as_ptr() as *mut f32, max_t * n_in);
                 for (i, v) in xs.iter_mut().enumerate() {
                     *v = ((i % 17) as f32 - 8.0) * 0.01;
                 }
             }
             print!("{:>8} {:>12}", ty.name(), format!("{n_in}x{n_out}"));
-            for t_len in ts {
+            if verify {
+                print!(" {:>9.1}", time_matvec(dev, grids, ty, (n_in, n_out), [&w, &x, &y]));
+            }
+            // In `verify` mode a second row times the small-batch `gemm_t8_*` kernels.
+            for t8 in [false, true] {
+                if t8 && !verify {
+                    break;
+                }
+                if t8 {
+                    print!("\n{:>8} {:>12} {:>9}", "", "gemm_t8", "");
+                }
+            for &t_len in ts {
                 let p = GemmParams {
                     n_in: n_in as u32,
                     n_out: n_out as u32,
@@ -264,7 +303,12 @@ fn bench_gemm(dev: &MetalDevice, grids: &ProtocolObject<dyn MTLBuffer>, only: Op
                 for _ in 0..3 {
                     let cmd = dev.queue.commandBuffer().unwrap();
                     let enc = cmd.computeCommandEncoder().unwrap();
-                    enc.setComputePipelineState(dev.gemm_pipeline(ty));
+                    let (pipeline, grid) = if t8 {
+                        (dev.gemm_t8_pipeline(ty), gemm_t8_grid(n_out, t_len))
+                    } else {
+                        (dev.gemm_pipeline(ty), gemm_grid(n_out, t_len))
+                    };
+                    enc.setComputePipelineState(pipeline);
                     unsafe {
                         enc.setBuffer_offset_atIndex(Some(&*w), 0, 0);
                         enc.setBuffer_offset_atIndex(Some(&*x), 0, 1);
@@ -274,10 +318,7 @@ fn bench_gemm(dev: &MetalDevice, grids: &ProtocolObject<dyn MTLBuffer>, only: Op
                         enc.setBytes_length_atIndex(ptr, std::mem::size_of::<GemmParams>(), 4);
                     }
                     for _ in 0..iters {
-                        enc.dispatchThreadgroups_threadsPerThreadgroup(
-                            gemm_grid(n_out, t_len),
-                            size1d(GEMM_TG_THREADS),
-                        );
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(grid, size1d(GEMM_TG_THREADS));
                     }
                     enc.endEncoding();
                     cmd.commit();
@@ -285,6 +326,107 @@ fn bench_gemm(dev: &MetalDevice, grids: &ProtocolObject<dyn MTLBuffer>, only: Op
                     best = best.min((cmd.GPUEndTime() - cmd.GPUStartTime()) * 1000.0 / iters as f64);
                 }
                 print!(" {:>14}", format!("{:.1}/{:.0}", best, flops / best / 1e6));
+            }
+            }
+            println!();
+        }
+    }
+}
+
+/// Best-of-3 GPU milliseconds for one `matvec_*` of `w` against the first row of `x`.
+fn time_matvec(
+    dev: &MetalDevice,
+    grids: &ProtocolObject<dyn MTLBuffer>,
+    ty: GgmlType,
+    (n_in, n_out): (usize, usize),
+    [w, x, y]: [&ProtocolObject<dyn MTLBuffer>; 3],
+) -> f64 {
+    let p = MatvecParams {
+        n_in: n_in as u32,
+        n_out: n_out as u32,
+        row_bytes: quant::row_byte_len(ty, n_in) as u32,
+        _pad: 0,
+    };
+    let rows_per_tg = silicon_infer::metal::device::matvec_rows_per_tg(ty);
+    let mut best = f64::MAX;
+    for _ in 0..3 {
+        let cmd = dev.queue.commandBuffer().unwrap();
+        let enc = cmd.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(dev.matvec_pipeline(ty));
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(w), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(x), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(y), 0, 2);
+            enc.setBuffer_offset_atIndex(Some(grids), 0, 3);
+            let ptr = NonNull::new_unchecked((&p as *const MatvecParams) as *mut c_void);
+            enc.setBytes_length_atIndex(ptr, std::mem::size_of::<MatvecParams>(), 4);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size1d(n_out.div_ceil(rows_per_tg)), size1d(128));
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        best = best.min((cmd.GPUEndTime() - cmd.GPUStartTime()) * 1000.0);
+    }
+    best
+}
+
+/// `multivec{2,4,8}_iq2_xxs` against `matvec` and `gemm`, on the 27B's `IQ2_XXS` shapes.
+fn bench_multivec(dev: &MetalDevice, grids: &ProtocolObject<dyn MTLBuffer>) {
+    let ty = GgmlType::IQ2XXS;
+    let ts = [1usize, 2, 3, 4, 5, 7, 8, 9, 16];
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for (n_in, n_out) in [(5120usize, 17408usize), (17408, 5120), (5120, 10240)] {
+        let row_bytes = quant::row_byte_len(ty, n_in);
+        let w = alloc_shared(&dev.device, row_bytes * n_out).unwrap();
+        let x = alloc_shared(&dev.device, 16 * n_in * 4).unwrap();
+        let y = alloc_shared(&dev.device, 16 * n_out * 4).unwrap();
+        unsafe {
+            for c in std::slice::from_raw_parts_mut(w.contents().as_ptr() as *mut u8, row_bytes * n_out).chunks_mut(8) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                c.copy_from_slice(&seed.to_le_bytes()[..c.len()]);
+            }
+            let xs = std::slice::from_raw_parts_mut(x.contents().as_ptr() as *mut f32, 16 * n_in);
+            for (i, v) in xs.iter_mut().enumerate() {
+                *v = ((i % 17) as f32 - 8.0) * 0.01;
+            }
+        }
+        let matvec = time_matvec(dev, grids, ty, (n_in, n_out), [&w, &x, &y]);
+        println!("\nIQ2_XXS {n_in}x{n_out}: matvec {matvec:.2} ms (one token)");
+        println!("{:>3} {:>8} {:>8} {:>8} {:>8}", "T", "gemm", "mv2", "mv4", "mv8");
+        for t_len in ts {
+            let p = GemmParams {
+                n_in: n_in as u32,
+                n_out: n_out as u32,
+                row_bytes: row_bytes as u32,
+                t_len: t_len as u32,
+            };
+            let time = |pso: &ProtocolObject<dyn objc2_metal::MTLComputePipelineState>, grid: MTLSize, tg: usize| {
+                (0..5)
+                    .map(|_| {
+                        let cmd = dev.queue.commandBuffer().unwrap();
+                        let enc = cmd.computeCommandEncoder().unwrap();
+                        enc.setComputePipelineState(pso);
+                        unsafe {
+                            for (i, buf) in [&*w, &*x, &*y, grids].into_iter().enumerate() {
+                                enc.setBuffer_offset_atIndex(Some(buf), 0, i);
+                            }
+                            let ptr = NonNull::new_unchecked((&p as *const GemmParams) as *mut c_void);
+                            enc.setBytes_length_atIndex(ptr, std::mem::size_of::<GemmParams>(), 4);
+                        }
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(grid, size1d(tg));
+                        enc.endEncoding();
+                        cmd.commit();
+                        cmd.waitUntilCompleted();
+                        (cmd.GPUEndTime() - cmd.GPUStartTime()) * 1000.0
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            print!("{t_len:>3} {:>8.2}", time(dev.gemm_pipeline(ty), gemm_grid(n_out, t_len), GEMM_TG_THREADS));
+            for nt in [2usize, 4, 8] {
+                let grid = MTLSize { width: n_out.div_ceil(16), height: t_len.div_ceil(nt), depth: 1 };
+                print!(" {:>8.2}", time(dev.pipeline(&format!("multivec{nt}_iq2_xxs")), grid, 128));
             }
             println!();
         }

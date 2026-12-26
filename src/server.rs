@@ -11,7 +11,6 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,14 +20,13 @@ use serde_json::json;
 use crate::chat::{
     ends_in_open_think, ChatMessage, ChatTemplate, ReasoningEffort, StopCriteria,
 };
-use crate::generation::{
-    generate, DecodeParams, FinishReason, Forward, StopCheck, StopText,
-};
+use crate::generation::FinishReason;
 use crate::gguf::GgufFile;
-use crate::metal::{AnyMetalModel, MetalSession};
+use crate::metal::{AnyMetalModel, DraftFiles, Session, SpecOptions};
 use crate::mmap::MmapFile;
 use crate::model::ModelConfig;
 use crate::sampler::Sampler;
+use crate::speculative::SpecStats;
 use crate::stream::{ChannelParser, StreamEvent};
 use crate::tokenizer::Tokenizer;
 
@@ -46,6 +44,7 @@ pub struct ServerConfig {
     pub default_min_p: f32,
     pub default_rep_penalty: f32,
     pub default_seed: u64,
+    pub spec: SpecOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,10 +440,16 @@ pub fn run_metal_server(
 ) {
     let t0 = Instant::now();
     let model = AnyMetalModel::load(cfg.clone(), gguf, mmap).expect("Metal model load failed");
-    let state = model
-        .new_state_with_max_ctx(srv_cfg.max_ctx)
-        .expect("MetalState alloc failed");
-    let mut session = MetalSession::new(state);
+    let fail = |what: &str, e: io::Error| -> ! {
+        eprintln!("error: {what}: {e}");
+        std::process::exit(1);
+    };
+    let draft_path = srv_cfg.spec.draft_model.as_deref();
+    let draft_files = draft_path.map(|p| DraftFiles::open(p, gguf).unwrap_or_else(|e| fail("draft", e)));
+    let draft = draft_files.as_ref().map(|f| f.load().unwrap_or_else(|e| fail("draft", e)));
+    let mut session = Session::new(&model, draft.as_ref(), &srv_cfg.spec, srv_cfg.max_ctx)
+        .unwrap_or_else(|e| fail("session", e));
+    session.warm_up();
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let tmpl = ChatTemplate::from_gguf(gguf).ok();
@@ -462,6 +467,9 @@ pub fn run_metal_server(
         load_ms,
         session.max_ctx(),
     );
+    if let Some(path) = draft_path {
+        eprintln!("Speculative decoding with draft {}", path.display());
+    }
     eprintln!("Listening on http://{addr}");
     eprintln!("  GET  http://{addr}/v1/models");
     eprintln!("  POST http://{addr}/v1/chat/completions");
@@ -519,7 +527,6 @@ pub fn run_metal_server(
                     &mut stream,
                     srv_cfg,
                     cfg,
-                    &model,
                     &mut session,
                     tok,
                     tmpl.as_ref(),
@@ -546,8 +553,7 @@ fn handle_chat_completions(
     stream: &mut TcpStream,
     srv_cfg: &ServerConfig,
     cfg: &ModelConfig,
-    model: &AnyMetalModel,
-    session: &mut MetalSession,
+    session: &mut Session,
     tok: &Tokenizer,
     tmpl: Option<&ChatTemplate>,
 ) {
@@ -665,7 +671,7 @@ fn handle_chat_completions(
     let prefill_slice = &prompt_ids[plan.reused()..];
 
     let tp0 = Instant::now();
-    let (mut last_logits, prefill_stats) = session.prefill(model, prefill_slice);
+    let (last_logits, prefill_stats) = session.prefill(prefill_slice);
     let prefill_wall_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
     let mut reply = Reply::new(stream, do_stream, completion_id, model_name, created);
@@ -682,25 +688,13 @@ fn handle_chat_completions(
     };
 
     let td0 = Instant::now();
-    let params = DecodeParams {
-        sampler: &mut sampler,
-        stop: &stop,
+    let (run, spec_stats) = session.generate(
+        &mut sampler,
+        &stop,
         max_tokens,
-        stop_check: StopCheck::AfterEmit,
-        stop_text: StopText::Pieces,
-    };
-    let Ok(run) = generate(
-        params,
-        &mut last_logits,
+        last_logits,
         &mut history,
         |ids| tok.decode(ids),
-        |id, logits| {
-            if session.pos() + 1 >= session.max_ctx() {
-                return Ok::<_, Infallible>(Forward::ContextFull);
-            }
-            *logits = session.forward(model, id).0;
-            Ok(Forward::Done)
-        },
         |_, piece| {
             reply.event(parser.push(piece));
             if reply.is_open() {
@@ -734,7 +728,7 @@ fn handle_chat_completions(
         0.0
     };
     eprintln!(
-        "[http] POST /v1/chat/completions | stream={} | prompt={} tok ({} new, {:.1} ms gpu / {:.1} tok/s, {:.1} ms wall) | gen={} tok ({:.2} tok/s) | finish={}{}",
+        "[http] POST /v1/chat/completions | stream={} | prompt={} tok ({} new, {:.1} ms gpu / {:.1} tok/s, {:.1} ms wall) | gen={} tok ({:.2} tok/s){} | finish={}{}",
         do_stream,
         prompt_ids.len(),
         prefill_slice.len(),
@@ -743,6 +737,7 @@ fn handle_chat_completions(
         prefill_wall_ms,
         completion_tokens,
         decode_tok_s,
+        spec_stats.as_ref().map(SpecStats::summary).unwrap_or_default(),
         run.finish.as_str(),
         if run.finish == FinishReason::Cancelled { " [disconnected]" } else { "" },
     );
