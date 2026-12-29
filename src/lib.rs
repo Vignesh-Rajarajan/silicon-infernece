@@ -10,6 +10,7 @@ pub mod decision;
 pub mod engine;
 pub mod generation;
 pub mod gguf;
+pub mod json_grammar;
 pub mod litertlm;
 #[cfg(target_os = "macos")]
 pub mod metal;
@@ -25,3 +26,4 @@ pub mod server;
 pub mod speculative;
 pub mod stream;
 pub mod tokenizer;
+pub mod tool_call;

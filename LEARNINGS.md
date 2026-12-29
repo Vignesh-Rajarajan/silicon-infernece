@@ -944,7 +944,7 @@ M2 Air, 16 GB, mostly single runs. Details are in Stages 15-17 and `LEARNINGS_SP
 
 **Measuring lessons.** 27B whole-token times ranged from 226 to 396 ms in one day on both old and new builds, so only alternating runs compare. A sleeping Mac inflated a scripted timing to 20 minutes (`caffeinate -i` avoids it). `--check` takes the model from `-m`; a bare path is read as the prompt.
 
-**Open.** Inkling `--check` with a 20-token path prompt fails node parity (`ffn_moe_out`, cos 0.9969), before and after these changes; greedy tokens match. Nemotron's pre-tokenizer still differs from `llama.cpp` (15 of 134 blocks under the Qwen rule). Greedy speculative output can differ from plain decode in long degenerate runs.
+**Open.** Inkling `--check` with a 20-token path prompt fails node parity (`ffn_moe_out`, cos 0.9969), before and after these changes; greedy tokens match. Nemotron's pre-tokenizer differed from `llama.cpp` (fixed later: `LEARNINGS_SPECULATIVE.md` 15.3). Greedy speculative output can differ from plain decode in long degenerate runs.
 
 ## Quick Study Map (Topics Worth Reading Deeper)
 If you want to go deeper into any of the foundations we used above, these are the exact search terms / textbook topics:

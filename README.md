@@ -135,10 +135,10 @@ silicon-infer -m <target.gguf> --draft-model <small.gguf> --backend metal --repl
 | `--no-draft-adaptive` | off | Draft `k` tokens every round |
 | `--draft-ngram <n>` | off | Draft by copying what followed the last `n` tokens; works without `--draft-model` |
 
-On an M2 with Qwen3.8-27B and a Qwen3.5-0.8B draft, code was about 2.3x faster (single-shot eval), factual text about the same, and **creative writing slower** (0.77-0.95x): leave the draft off for prose. Greedy output matched plain decoding except in long runs of repeated tokens.
+On an M2 with Qwen3.8-27B and a Qwen3.5-0.8B draft, completing code given in the prompt was about 2.3x faster (single-shot eval), writing new code from a one-line request only 1.15x, factual text about the same, and **creative writing slower** (0.77-0.95x): leave the draft off for prose. Greedy output matched plain decoding except at near-ties and in long runs of repeated tokens.
 
 #### OpenAI-compatible HTTP server (`--serve`)
-Starts a zero-dependency local server with SSE streaming, `reasoning_content` separation, and exact token-prefix KV cache reuse. On `qwen35`, a follow-up that drops `reasoning_content` or edits the last message rewinds to a snapshot and re-reads only what changed (also in `--repl`; switching conversations still re-reads everything):
+Starts a zero-dependency local server with SSE streaming, `reasoning_content` separation, and exact token-prefix KV cache reuse. On `qwen35`, a follow-up that drops `reasoning_content` or edits the last message rewinds to a snapshot and re-reads only what changed (also in `--repl`; switching conversations re-reads everything unless `--cache-slots` keeps more than one):
 
 ```bash
 cargo run --release -- --serve --host 127.0.0.1 --port 8080
@@ -161,6 +161,19 @@ curl http://127.0.0.1:8080/v1/chat/completions \
     "stream": false
   }'
 ```
+
+##### Request options (Metal server)
+
+| Field | Notes |
+|---|---|
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `max_tokens` | As usual |
+| `repetition_penalty`, `frequency_penalty`, `presence_penalty` | The last two count only the reply; -2 to 2 |
+| `tools`, `tool_choice` | `auto` or `none`. Qwen 3.5/3.8 and Inkling; calls come back as `tool_calls`, results go in `role: "tool"` messages |
+| `response_format` | `json_object` or `json_schema` |
+
+`response_format` forces the reply to be JSON of that shape, after any thinking. The model is not shown the schema, so say what you want in the prompt too. Supported keywords: `type` (a single one), `properties`, `required`, `additionalProperties` (true or false), `items`, `enum`, `const`; others are refused. An object with `properties` gets only those keys. It can't be combined with `tools`, it decodes without the draft model, and a reply cut off by `max_tokens` (`finish_reason: "length"`) is incomplete JSON: arrays have no length limit, so allow room.
+
+`--cache-slots <n>` (default 1) keeps `n` conversations cached. Each slot holds its own KV cache and snapshots (on the 27B at 4K context, roughly 0.4 to 0.7 GB), so 2 or 3 is the practical limit on 16 GB.
 
 #### Gemma 4 E2B `.litertlm` (Core AI / ANE)
 Same Skyfall bundle, native path (no LiteRT-LM dylibs). First load specializes the decoder for this Mac (~30–40 s) and caches the `.aimodel` under `~/Library/Caches/silicon-infer/coreai/`.
@@ -233,6 +246,7 @@ All options can be set via CLI flags, `SILICON_INFER_*` environment variables (l
 | `--peak-bw <GB/s>` | `SILICON_INFER_PEAK_BW_GBS` | `peak_bw_gbs` | `100.0` | Peak memory bandwidth for `--bench` % |
 | `--host <addr>` | `SILICON_INFER_HOST` | `host` | `127.0.0.1` | Bind address for `--serve` |
 | `--port <N>` | `SILICON_INFER_PORT` | `port` | `8080` | Bind port for `--serve` |
+| `--cache-slots <n>` | - | - | `1` | Conversations `--serve` keeps cached |
 | `-n, --max-tokens <N>` | `SILICON_INFER_MAX_TOKENS` | `max_tokens` | `64` (`1024` REPL/serve, `32` check) | Maximum tokens to generate |
 | `--system <text>` | `SILICON_INFER_SYSTEM` | `system_prompt` | none | Optional system message |
 | `--effort <f>` | `SILICON_INFER_EFFORT` | `reasoning_effort` | template default | Reasoning effort: `0.0..0.99` (Inkling) or `low`, `medium`, `high`, `xhigh` (Qwen; its default is `xhigh`) |
@@ -286,7 +300,7 @@ Inkling-2-Mini (`inkling2_loop`) is a non-standard looped MoE transformer:
 │   ├── gguf.rs / mmap.rs        # Fast BufReader::seek_relative GGUF parser + zero-copy mmap
 │   ├── tokenizer.rs             # GPT-2 byte-level BPE (per-model pre-tokenizer rules) + SentencePiece
 │   ├── chat.rs                  # MiniJinja chat_template renderer, StopCriteria, ChatStreamFormatter
-│   ├── sampler.rs               # Greedy / temp / top-k / top-p / min-p / repetition penalty
+│   ├── sampler.rs               # Greedy / temp / top-k / top-p / min-p / penalties
 │   ├── engine.rs                # High-level CPU generation loop
 │   ├── model/                   # CPU reference forward pass, loop controllers, Ring/Grow KV store
 │   ├── ops/                     # CPU attention, MoE, short-conv, RMSNorm

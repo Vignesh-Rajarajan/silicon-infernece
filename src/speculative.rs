@@ -222,6 +222,7 @@ impl<T: SpecModel, D: SpecModel> Speculator<'_, T, D> {
     }
 
     fn commit(&mut self, logits: &[f32], token: u32) {
+        self.sampler.advance(token);
         self.stats.logprobs.push(log_prob(logits, token));
         self.stats.margins.push(top_margin(logits));
         self.history.push(token);

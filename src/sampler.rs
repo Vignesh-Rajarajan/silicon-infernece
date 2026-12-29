@@ -1,6 +1,8 @@
 //! Token sampling (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`, `rep_penalty`)
 //! backed by a tiny dependency-free xorshift64 PRNG.
 
+use crate::json_grammar::Constraint;
+
 /// Minimal 64-bit xorshift PRNG (zero external dependencies).
 #[derive(Debug, Clone)]
 pub struct XorShift64 {
@@ -32,6 +34,10 @@ impl XorShift64 {
     }
 }
 
+/// Candidates kept under a constraint when `top_k` does not limit them; testing all of a large
+/// vocabulary for every token would cost too much.
+const MAX_CONSTRAINED: usize = 64;
+
 /// Configurable token sampler.
 ///
 /// - When `greedy == true` or `temp <= 0.0`, selects `argmax(logits)` with the **lowest token ID
@@ -46,6 +52,15 @@ pub struct Sampler {
     pub top_p: f32,
     pub min_p: f32,
     pub rep_penalty: f32,
+    /// Taken off a token's logit once per time the reply has used it (OpenAI `frequency_penalty`).
+    pub frequency_penalty: f32,
+    /// Taken off once if the reply has used it at all (OpenAI `presence_penalty`).
+    pub presence_penalty: f32,
+    /// Where the reply starts in `recent_tokens`; the two penalties above ignore the prompt.
+    pub penalty_from: usize,
+    /// Limits the reply to a JSON document. Whoever picks a token must call `advance`;
+    /// `sample` does.
+    pub constraint: Option<Constraint>,
     pub rng: XorShift64,
 }
 
@@ -58,6 +73,10 @@ impl Sampler {
             top_p: 1.0,
             min_p: 0.0,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            penalty_from: 0,
+            constraint: None,
             rng: XorShift64::new(42),
         }
     }
@@ -77,6 +96,10 @@ impl Sampler {
             top_p,
             min_p,
             rep_penalty,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            penalty_from: 0,
+            constraint: None,
             rng: XorShift64::new(seed),
         }
     }
@@ -88,14 +111,30 @@ impl Sampler {
         // Fast path: pure greedy without repetition penalty.
         if (self.greedy || self.temp <= 0.0)
             && ((self.rep_penalty - 1.0).abs() < 1e-7 || recent_tokens.is_empty())
+            && !self.counts_reply(recent_tokens)
+            && !self.constraint.as_ref().is_some_and(Constraint::is_active)
         {
-            return argmax_lowest_tie(logits);
+            let token = argmax_lowest_tie(logits);
+            self.advance(token);
+            return token;
         }
         let cands = self.distribution(logits, recent_tokens);
-        if self.greedy || self.temp <= 0.0 {
-            return cands[0].0;
+        let token = if self.greedy || self.temp <= 0.0 { cands[0].0 } else { self.draw(&cands) };
+        self.advance(token);
+        token
+    }
+
+    /// Tells the constraint, if any, which token was chosen.
+    pub fn advance(&mut self, token: u32) {
+        if let Some(constraint) = self.constraint.as_mut() {
+            constraint.advance(token);
         }
-        self.draw(&cands)
+    }
+
+    /// Whether the frequency or presence penalty changes anything for this history.
+    fn counts_reply(&self, recent_tokens: &[u32]) -> bool {
+        (self.frequency_penalty != 0.0 || self.presence_penalty != 0.0)
+            && recent_tokens.len() > self.penalty_from
     }
 
     /// The `(token, weight)` candidates `sample` draws from, after every filter. Weights need not
@@ -121,8 +160,29 @@ impl Sampler {
             }
         }
 
+        if self.counts_reply(recent_tokens) {
+            let mut reply = recent_tokens[self.penalty_from..].to_vec();
+            reply.sort_unstable();
+            for run in reply.chunk_by(|a, b| a == b) {
+                if let Some(logit) = work.get_mut(run[0] as usize) {
+                    *logit -= run.len() as f32 * self.frequency_penalty + self.presence_penalty;
+                }
+            }
+        }
+
+        let constraint = self.constraint.as_ref().filter(|c| c.is_active());
+        let mut allowed = constraint.map(Constraint::filter);
+
         if self.greedy || self.temp <= 0.0 {
-            return vec![(argmax_lowest_tie(&work), 1.0)];
+            let best = argmax_lowest_tie(&work);
+            let Some(allowed) = allowed.as_mut() else { return vec![(best, 1.0)] };
+            if allowed(best) {
+                return vec![(best, 1.0)];
+            }
+            let mut order: Vec<u32> = (0..work.len() as u32).collect();
+            order.sort_unstable_by(|&a, &b| work[b as usize].total_cmp(&work[a as usize]).then(a.cmp(&b)));
+            let token = order.into_iter().find(|&id| allowed(id));
+            return vec![(token.unwrap_or_else(|| constraint.expect("filtering").fallback()), 1.0)];
         }
 
         // Build candidate list `(token_id, scaled_logit)`.
@@ -139,11 +199,21 @@ impl Sampler {
         };
 
         // Top-k truncation before softmax (partial sort for speed on 200k vocab).
-        if self.top_k > 0 && self.top_k < cands.len() {
-            cands.select_nth_unstable_by(self.top_k, cmp_desc);
-            cands.truncate(self.top_k);
+        if let Some(allowed) = allowed.as_mut() {
+            // Top-k counts only tokens the constraint accepts.
+            let limit = if self.top_k > 0 { self.top_k } else { MAX_CONSTRAINED };
+            cands.sort_unstable_by(cmp_desc);
+            cands = cands.into_iter().filter(|c| allowed(c.0)).take(limit).collect();
+            if cands.is_empty() {
+                return vec![(constraint.expect("filtering").fallback(), 1.0)];
+            }
+        } else {
+            if self.top_k > 0 && self.top_k < cands.len() {
+                cands.select_nth_unstable_by(self.top_k, cmp_desc);
+                cands.truncate(self.top_k);
+            }
+            cands.sort_unstable_by(cmp_desc);
         }
-        cands.sort_unstable_by(cmp_desc);
 
         // Softmax over surviving candidates.
         let max_l = cands[0].1;
@@ -233,6 +303,36 @@ mod tests {
         let mut s = Sampler::greedy();
         s.rep_penalty = 1.5; // 4.0 / 1.5 = 2.667 < 3.5
         assert_eq!(s.sample(&logits, &[1]), 2);
+    }
+
+    #[test]
+    fn frequency_and_presence_penalties_count_only_the_reply() {
+        let logits = [5.0f32, 4.0, 0.0];
+        let with = |frequency, presence, from| {
+            let mut s = Sampler::greedy();
+            (s.frequency_penalty, s.presence_penalty, s.penalty_from) = (frequency, presence, from);
+            s.sample(&logits, &[0, 0, 1])
+        };
+        // Token 0 is used twice and token 1 once: 5 - 2f against 4 - f.
+        assert_eq!(with(0.9, 0.0, 0), 0);
+        assert_eq!(with(1.1, 0.0, 0), 1);
+        // Presence counts each token once, so it cannot reorder two used tokens.
+        assert_eq!(with(0.0, 1.5, 0), 0);
+        assert_eq!(with(0.0, 6.0, 0), 2);
+        // Token 0 belongs to the prompt here.
+        assert_eq!(with(2.0, 0.0, 2), 0);
+    }
+
+    #[test]
+    fn greedy_sampling_tells_a_waiting_constraint_what_it_chose() {
+        use crate::json_grammar::Grammar;
+        use std::sync::Arc;
+        // Token 0 ends the thinking, 1 is `{`, 2 is prose.
+        let tokens = Arc::new(vec![Vec::new(), b"{".to_vec(), b"hi".to_vec()]);
+        let mut s = Sampler::greedy();
+        s.constraint = Some(Constraint::new(Grammar::any_object(), tokens, vec![0], Some(0)));
+        assert_eq!(s.sample(&[1.0, 0.0, 0.5], &[]), 0);
+        assert_eq!(s.sample(&[0.0, 0.5, 1.0], &[]), 1);
     }
 
     #[test]

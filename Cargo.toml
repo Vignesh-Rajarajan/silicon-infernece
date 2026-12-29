@@ -10,7 +10,7 @@ description = "Custom Rust + Apple Metal GGUF inference engine for Apple Silicon
 # summation order identical to single-threaded execution (bit-exact parity check).
 rayon = "1"
 # Renders HuggingFace Jinja2 `tokenizer.chat_template` metadata from GGUF.
-minijinja = { version = "2", features = ["builtins", "json", "loader", "macros"] }
+minijinja = { version = "2", features = ["builtins", "json", "loader", "macros", "preserve_order"] }
 # JSON serialization for OpenAI-compatible `--serve` HTTP API.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
