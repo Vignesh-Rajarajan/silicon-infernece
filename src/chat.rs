@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
+use minijinja::value::Kwargs;
 use minijinja::{context, Environment, Error, ErrorKind, Value};
 use serde::Deserialize;
 
@@ -23,6 +24,11 @@ pub struct ChatMessage {
     pub content: String,
     /// Thinking of a past assistant turn; templates only see it when set.
     pub reasoning_content: Option<String>,
+    /// Calls a past assistant turn made, OpenAI-shaped but with `arguments` as an object.
+    pub tool_calls: Option<serde_json::Value>,
+    /// On a `tool` message: which call it answers, and the tool's name.
+    pub tool_call_id: Option<String>,
+    pub name: Option<String>,
 }
 
 /// Effort levels accepted by name (Qwen); Inkling-2 takes a float instead.
@@ -108,6 +114,9 @@ impl ChatMessage {
             role: role.into(),
             content: content.into(),
             reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
         }
     }
 
@@ -149,6 +158,7 @@ pub struct ChatTemplate {
     enable_thinking: Option<bool>,
     mentions_enable_thinking: bool,
     mentions_reasoning_content: bool,
+    mentions_tools: bool,
 }
 
 impl ChatTemplate {
@@ -207,6 +217,7 @@ impl ChatTemplate {
                 _ => Err(Error::from(ErrorKind::UnknownMethod)),
             }
         });
+        env.add_filter("tojson", python_tojson);
         env.add_template_owned("chat".to_string(), cleaned)
             .map_err(|e| {
                 io::Error::new(
@@ -221,6 +232,7 @@ impl ChatTemplate {
             enable_thinking: None,
             mentions_enable_thinking: raw.contains("enable_thinking"),
             mentions_reasoning_content: raw.contains("reasoning_content"),
+            mentions_tools: raw.contains("tools"),
         })
     }
 
@@ -253,12 +265,28 @@ impl ChatTemplate {
         self.render_with(messages, reasoning_effort, None)
     }
 
+    /// False when declaring tools cannot change this template's output.
+    pub fn supports_tools(&self) -> bool {
+        self.mentions_tools
+    }
+
     /// `render` with `enable_thinking` overridden for this call only.
     pub fn render_with(
         &self,
         messages: &[ChatMessage],
         reasoning_effort: Option<&ReasoningEffort>,
         enable_thinking: Option<bool>,
+    ) -> io::Result<String> {
+        self.render_tools(messages, reasoning_effort, enable_thinking, None)
+    }
+
+    /// `render_with`, declaring `tools` (an OpenAI `tools` array) to the model.
+    pub fn render_tools(
+        &self,
+        messages: &[ChatMessage],
+        reasoning_effort: Option<&ReasoningEffort>,
+        enable_thinking: Option<bool>,
+        tools: Option<&serde_json::Value>,
     ) -> io::Result<String> {
         let tmpl = self.env.get_template("chat").map_err(|e| {
             io::Error::new(
@@ -276,6 +304,15 @@ impl ChatTemplate {
                 if let Some(r) = &m.reasoning_content {
                     map.insert("reasoning_content".to_string(), Value::from(r.as_str()));
                 }
+                if let Some(calls) = &m.tool_calls {
+                    map.insert("tool_calls".to_string(), Value::from_serialize(calls));
+                }
+                if let Some(id) = &m.tool_call_id {
+                    map.insert("tool_call_id".to_string(), Value::from(id.as_str()));
+                }
+                if let Some(name) = &m.name {
+                    map.insert("name".to_string(), Value::from(name.as_str()));
+                }
                 Value::from(map)
             })
             .collect();
@@ -290,7 +327,10 @@ impl ChatTemplate {
             .or(self.enable_thinking)
             .map_or(Value::UNDEFINED, Value::from);
 
+        let tools = tools.map_or(Value::UNDEFINED, Value::from_serialize);
+
         tmpl.render(context!(
+            tools => tools,
             messages => msg_values,
             reasoning_effort => effort,
             add_generation_prompt => true,
@@ -304,6 +344,79 @@ impl ChatTemplate {
                 format!("chat_template render error: {e}"),
             )
         })
+    }
+}
+
+/// Jinja's `tojson` as `transformers` defines it, which is what the templates were written for:
+/// Python `json.dumps` with `ensure_ascii=False`. The built-in filter writes `<` as `\u003c`,
+/// packs separators tightly and rejects `sort_keys` and `separators`.
+fn python_tojson(value: Value, args: Kwargs) -> Result<Value, Error> {
+    let indent: Option<usize> = args.get("indent")?;
+    let sort_keys: Option<bool> = args.get("sort_keys")?;
+    let separators: Option<Vec<String>> = args.get("separators")?;
+    args.assert_all_used()?;
+    let (item, key) = match separators.as_deref() {
+        Some([item, key]) => (item.as_str(), key.as_str()),
+        Some(_) => return Err(Error::new(ErrorKind::InvalidOperation, "separators needs two strings")),
+        None => (if indent.is_some() { "," } else { ", " }, ": "),
+    };
+    let json = serde_json::to_value(&value)
+        .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("cannot serialize to JSON: {e}")))?;
+    let format = JsonFormat { indent, sort_keys: sort_keys.unwrap_or(false), item, key };
+    let mut out = String::new();
+    format.write(&json, 0, &mut out);
+    Ok(Value::from_safe_string(out))
+}
+
+struct JsonFormat<'a> {
+    indent: Option<usize>,
+    sort_keys: bool,
+    item: &'a str,
+    key: &'a str,
+}
+
+impl JsonFormat<'_> {
+    fn write(&self, value: &serde_json::Value, depth: usize, out: &mut String) {
+        use serde_json::Value as Json;
+        let newline = |out: &mut String, depth: usize| {
+            if let Some(n) = self.indent {
+                out.push('\n');
+                out.push_str(&" ".repeat(n * depth));
+            }
+        };
+        match value {
+            Json::Array(items) if !items.is_empty() => {
+                out.push('[');
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(self.item);
+                    }
+                    newline(out, depth + 1);
+                    self.write(v, depth + 1, out);
+                }
+                newline(out, depth);
+                out.push(']');
+            }
+            Json::Object(map) if !map.is_empty() => {
+                let mut entries: Vec<_> = map.iter().collect();
+                if self.sort_keys {
+                    entries.sort_by_key(|e| e.0);
+                }
+                out.push('{');
+                for (i, (k, v)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(self.item);
+                    }
+                    newline(out, depth + 1);
+                    out.push_str(&Json::from(k.as_str()).to_string());
+                    out.push_str(self.key);
+                    self.write(v, depth + 1, out);
+                }
+                newline(out, depth);
+                out.push('}');
+            }
+            scalar_or_empty => out.push_str(&scalar_or_empty.to_string()),
+        }
     }
 }
 
@@ -601,6 +714,21 @@ mod tests {
         assert_eq!(
             out,
             "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello!<|end_message|>"
+        );
+    }
+
+    #[test]
+    fn tojson_writes_what_python_writes() {
+        let render = |filter: &str| {
+            let source = format!("{{% for t in tools %}}{{{{ t | {filter} }}}}{{% endfor %}}");
+            let tmpl = ChatTemplate::from_source(&source).unwrap();
+            let tools = serde_json::json!([{ "name": "f<x>", "d": "it's é", "a": [1, {}] }]);
+            tmpl.render_tools(&[], None, None, Some(&tools)).unwrap()
+        };
+        assert_eq!(render("tojson"), r#"{"name": "f<x>", "d": "it's é", "a": [1, {}]}"#);
+        assert_eq!(
+            render(r#"tojson(sort_keys=true, separators=(",", ":"))"#),
+            r#"{"a":[1,{}],"d":"it's é","name":"f<x>"}"#
         );
     }
 }

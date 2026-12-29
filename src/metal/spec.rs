@@ -262,8 +262,11 @@ impl<'m, 'a> SpecSession<'m, 'a> {
         decode: impl Fn(&[u32]) -> String,
         on_token: impl FnMut(u32, &str) -> ControlFlow<()>,
     ) -> (Generation, SpecStats) {
+        // A rejected guess would need the constraint rolled back, so a constrained reply does
+        // not draft.
+        let k = if sampler.constraint.is_some() { 0 } else { self.k };
         let params = SpecParams {
-            k: self.k,
+            k,
             ngram: self.ngram,
             sampler,
             adaptive: self.adaptive,

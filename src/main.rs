@@ -61,6 +61,8 @@ impl Backend {
 }
 
 struct Cli {
+    /// Conversations `--serve` keeps cached at once.
+    cache_slots: usize,
     model_path: PathBuf,
     prompt: String,
     system_prompt: Option<String>,
@@ -129,6 +131,7 @@ fn print_usage() {
          \x20     --serve               Start local OpenAI-compatible HTTP server (/v1/chat/completions)\n\
          \x20     --host <addr>         HTTP bind address for --serve ($SILICON_INFER_HOST; default: 127.0.0.1)\n\
          \x20     --port <N>            HTTP bind port for --serve ($SILICON_INFER_PORT; default: 8080)\n\
+         \x20     --cache-slots <n>     Conversations --serve keeps cached at once (default: 1)\n\
          \x20     --hide-thinking       Suppress thinking tokens in --chat / --repl ($SILICON_INFER_HIDE_THINKING)\n\
          \x20     --no-think            Disable thinking (enable_thinking=false) in --chat / --repl / --serve\n\
          \x20     --raw-tags            Print raw special tags in chat mode ($SILICON_INFER_RAW_TAGS)\n\
@@ -227,6 +230,7 @@ fn parse_cli() -> Cli {
     let mut no_think = false;
     let mut raw_tags = env_bool("RAW_TAGS").or(file_cfg.raw_tags).unwrap_or(false);
     let mut greedy = false;
+    let mut cache_slots = 1usize;
     let mut max_tokens_opt: Option<usize> = env_parsed("MAX_TOKENS").or(file_cfg.max_tokens);
     let mut emu = env_bool("Q8_EMU")
         .or(file_cfg.emu)
@@ -332,6 +336,13 @@ fn parse_cli() -> Cli {
             "--port" if i + 1 < args.len() => {
                 port = args[i + 1].parse().unwrap_or_else(|_| {
                     eprintln!("Invalid u16 for --port: {}", args[i + 1]);
+                    process::exit(1);
+                });
+                i += 2;
+            }
+            "--cache-slots" if i + 1 < args.len() => {
+                cache_slots = args[i + 1].parse().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                    eprintln!("--cache-slots must be a whole number, at least 1, got {}", args[i + 1]);
                     process::exit(1);
                 });
                 i += 2;
@@ -537,6 +548,7 @@ fn parse_cli() -> Cli {
     });
 
     Cli {
+        cache_slots,
         model_path,
         prompt: prompt.unwrap_or_else(|| "The capital of France is".to_string()),
         system_prompt,
@@ -1843,6 +1855,7 @@ fn main() {
                 default_rep_penalty: cli.rep_penalty,
                 default_seed: cli.seed,
                 spec: spec_options(&cli),
+                cache_slots: cli.cache_slots,
             };
             run_metal_server(&srv_cfg, &cfg, &gguf, &mmap, &tok);
         }

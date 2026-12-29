@@ -646,3 +646,76 @@ Text was identical to a from-scratch run, with and without the draft.
 **Cost of the split**, prefill GPU ms, old -> new build, one run each: 57 tok 2038 -> 2577; 72 tok 2577 -> 2615; 102 tok 3812 -> 3677; 222 tok 7228 -> 7773. So up to about 0.55 s per turn.
 
 **Not covered:** a different conversation on the same server, or an edit to the first message, still re-reads everything.
+
+---
+
+## 13. Repeated, alternating measurements (27 December 2026)
+
+M2 Air, **on battery** (76% falling to 64%), `caffeinate -i`. Old = the build from before this round of work.
+
+**Plain decode** (`--bench --greedy -n 32`, five runs each, alternating), tok/s:
+
+| Build | Runs | Median |
+|---|---|---|
+| old | 4.41, 4.41, 4.48, 4.49, 4.48 | 4.48 |
+| new | 4.39, 4.47, 4.47, 4.47, 4.46 | 4.47 |
+
+Unchanged.
+
+**Draft on new code** ("Write a Python function that merges overlapping intervals. Include a docstring.", 160 tokens, greedy, no-think, adaptive k=7, new build):
+
+| | Runs, tok/s | Median |
+|---|---|---|
+| plain | 4.45, 4.44, 4.42, 4.46, 4.45 | 4.45 |
+| draft | 5.03, 5.11, 5.12, 5.06, 5.11 | 5.11 |
+
+**Miss in how we described it:** "about 2.3x on code" is for completing code given in the prompt (the HumanEval set). Code written from a one-line request gained **1.15x** (86 of 224 drafted accepted, 38%). All ten outputs were identical.
+
+**Rewind on a long chat** (server, ~2,100 tokens of history, reply sent back without reasoning, three trials). Server prefill time:
+
+| | Tokens read | Seconds | Median |
+|---|---|---|---|
+| re-read everything | 2,103 | 69.4, 73.7, 74.1 | 73.7 |
+| rewind | 45 | 2.4, 2.5, 2.8 | 2.5 |
+
+Same text both ways in all three. "Re-read" was forced on the same build by sending an unrelated request first, which is what every such follow-up cost before. Whole request with 16 reply tokens: 5.9-7.0 s against 72.9-78.4 s.
+
+---
+
+## 14. Rerun of the three cut-off code problems (27 December 2026)
+
+`spec_eval ... evals/specdec/rerun/prompts.jsonl evals/specdec/rerun/results.jsonl 0,7,a7`, `max_tokens` 1024 (was 384), current build, scored in Apple `container`.
+
+| Problem | Tokens | Result (plain, k=7, adaptive) |
+|---|---|---|
+| HumanEval/130 | 486 | pass, pass, pass |
+| HumanEval/124 | 602 | pass, pass, pass |
+| HumanEval/129 | 1024 (cap) | fail, fail, fail (still writing comments about approaches) |
+
+So two of the four failures in 8.5 were the token limit. HumanEval/91 is a model error (checks for the letter "I", not the word).
+
+**Greedy divergence:** 1 of 6 draft runs (129, adaptive) differs from plain, first at token 859; top-two logit margin 0.0074 plain, 0.0029 drafted. Same near-tie effect as 7.5.
+
+---
+
+## 15. Three open problems, investigated (27 December 2026)
+
+No engine code changed; every experiment below was reverted.
+
+### 15.1 Inkling `--check` fails on `ffn_moe_out`
+- Printed both sides' chosen experts: 959 of 960 selections identical; the one that differs is the failing node (step 1, visit 38), experts 37 (CPU) vs 126 (Metal), selection scores 0.08013464 vs 0.08013449 (gap 1.5e-7). The other path prompt has more such swaps (gaps 2e-6 to 4e-4).
+- **Wrong guess:** that the F16 router caused it (router logits differ by up to 0.0012). Running both router kernels in F32 (weights and input) left the error at 0.0011 and only moved the swaps (visit 44). The router's *input* already differs: earlier GPU arithmetic is half precision.
+- Fix options: make `--check` report a swap between near-tied experts as a tie (judge only the first divergence per token). No router change helps.
+- Also seen: with the 27B path as prompt, chunked prefill parity FAILED (logits cos 0.999998, next token differs).
+
+### 15.2 Draft output can differ from plain
+- Single-token kernels (`dot_grid8_signed_half`) form each partial dot product in `half`; batched `gemm*` kernels use `simdgroup_multiply_accumulate` into `float`. Both round inputs to `half`.
+- So the two paths cannot agree bit for bit, and batched is likely the more precise. **Not proven** that this is the whole cause (`multivec2` also accumulates in `half`).
+- Options: accept (near-ties only); accumulate single-token kernels in `float` (cost unmeasured); or run T=1 through `gemm_t8` (slower: about 1.8 ms vs 0.6-2 ms per matrix).
+
+### 15.3 Nemotron (`tekken` / `pixtral`) pre-tokenizer
+- Today's `Spaces` rule differs from `llama-tokenize` on **137 of 158** blocks. The earlier "15 of 134" was with the Qwen rule, which is not what runs.
+- A `tekken` rule (splits camelCase, single digits, `/` kept with punctuation, no contractions) matched **158 of 158**. First prototyped behind an environment variable.
+- Five easy `--decide` cases: same choice; probabilities moved by at most 0.00005. Close decisions were not tested.
+
+**Fixed (27 December 2026).** `PreTokenizer::Tekken`, gated on `tokenizer.ggml.pre` `pixtral` / `tekken`. 407 of 407 blocks (157 from source files, 250 random) match `llama-tokenize`; the same set matches for Qwen and Inkling. 102 tests pass. The patch file was applied and removed.

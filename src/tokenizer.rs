@@ -20,6 +20,8 @@ pub enum PreTokenizer {
     Qwen35,
     /// `"inkling2"`: the same rule, except that up to three digits stay together.
     Inkling2,
+    /// `"pixtral"` or `"tekken"` (Mistral's Tekken: Nemotron 3.5).
+    Tekken,
 }
 
 /// `\p{L}` or `\p{M}`: the standard library's `Alphabetic` misses the common combining accents.
@@ -73,6 +75,42 @@ fn qwen35_chunk_end(chars: &[char], i: usize, digits: usize) -> usize {
     }
 }
 
+/// `qwen35_chunk_end` for Tekken's pattern: camelCase splits, no contractions, one digit, and a
+/// symbol run may end in `/`:
+/// `[^\r\n\p{L}\p{N}]?U*L+`, `[^\r\n\p{L}\p{N}]?U+L*`, `\p{N}`, ` ?[^\s\p{L}\p{N}]+[\r\n/]*`,
+/// then the same whitespace rules. `U` is `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`, `L` is
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`: letters without case are both.
+fn tekken_chunk_end(chars: &[char], i: usize) -> usize {
+    let upper = |c: char| is_letter(c) && !c.is_lowercase();
+    let lower = |c: char| is_letter(c) && !c.is_uppercase();
+    let word = |from: usize| -> Option<usize> {
+        let up = from + chars[from..].iter().take_while(|&&c| upper(c)).count();
+        let low = |k: usize| k + chars[k..].iter().take_while(|&&c| lower(c)).count();
+        // `upper* lower+`, backtracking over letters that have no case, else `upper+`.
+        (from..=up).rev().find(|&k| chars.get(k).copied().is_some_and(lower)).map(low)
+            .or((up > from).then_some(up))
+    };
+    let c = chars[i];
+    if c != '\r' && c != '\n' && !is_letter(c) && !c.is_numeric() && i + 1 < chars.len() {
+        if let Some(e) = word(i + 1) {
+            return e;
+        }
+    }
+    if let Some(e) = word(i) {
+        return e;
+    }
+    if c.is_numeric() {
+        return i + 1;
+    }
+    let other = |c: char| !c.is_whitespace() && !is_letter(c) && !c.is_numeric();
+    let symbols = i + usize::from(c == ' ');
+    if chars.get(symbols).copied().is_some_and(other) {
+        let end = symbols + chars[symbols..].iter().take_while(|&&c| other(c)).count();
+        return end + chars[end..].iter().take_while(|&&c| matches!(c, '\r' | '\n' | '/')).count();
+    }
+    qwen35_chunk_end(chars, i, 1)
+}
+
 fn split_chunks(pre: PreTokenizer, text: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     match pre {
@@ -94,6 +132,15 @@ fn split_chunks(pre: PreTokenizer, text: &str) -> Vec<String> {
             let mut i = 0;
             while i < chars.len() {
                 let end = qwen35_chunk_end(&chars, i, digits);
+                chunks.push(chars[i..end].iter().collect());
+                i = end;
+            }
+        }
+        PreTokenizer::Tekken => {
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let end = tekken_chunk_end(&chars, i);
                 chunks.push(chars[i..end].iter().collect());
                 i = end;
             }
@@ -169,7 +216,7 @@ impl Tokenizer {
         let token_types: Option<Vec<i32>> = match gguf.metadata.get("tokenizer.ggml.token_type") {
             Some(MetadataValue::Array(arr)) => Some(
                 arr.iter()
-                    .map(|v| v.as_u64().map(|x| x as i32).unwrap_or(1))
+                    .map(|v| v.as_u32().map_or(1, |x| x as i32))
                     .collect(),
             ),
             _ => None,
@@ -246,6 +293,7 @@ impl Tokenizer {
         let pre = match gguf.metadata.get("tokenizer.ggml.pre").and_then(|v| v.as_str()) {
             Some("qwen35") => PreTokenizer::Qwen35,
             Some("inkling2") => PreTokenizer::Inkling2,
+            Some("pixtral" | "tekken") => PreTokenizer::Tekken,
             _ => PreTokenizer::Spaces,
         };
 
@@ -515,7 +563,19 @@ impl Tokenizer {
     }
 
     /// Decodes a sequence of token IDs back into a UTF-8 string.
+    /// What each token writes, indexed by id; special tokens write nothing here.
+    pub fn text_token_bytes(&self) -> Vec<Vec<u8>> {
+        let special: std::collections::HashSet<u32> = self.special_tokens.iter().map(|t| t.1).collect();
+        (0..self.id_to_token.len() as u32)
+            .map(|id| if special.contains(&id) { Vec::new() } else { self.decode_bytes(&[id]) })
+            .collect()
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
         match self.kind {
             TokenizerKind::Bpe => {
                 let mut bytes = Vec::new();
@@ -531,7 +591,7 @@ impl Tokenizer {
                         }
                     }
                 }
-                String::from_utf8_lossy(&bytes).into_owned()
+                bytes
             }
             TokenizerKind::SentencePiece => {
                 let mut bytes = Vec::new();
@@ -553,7 +613,7 @@ impl Tokenizer {
                         }
                     }
                 }
-                String::from_utf8_lossy(&bytes).into_owned()
+                bytes
             }
         }
     }
@@ -621,6 +681,16 @@ mod tests {
         tok.merge_ranks.insert(("\u{120}".into(), "x".into()), 2);
         // An indent of four: three spaces as one token, the last space joins the word.
         assert_eq!(tok.encode("\n    x"), [0, 5, 3]);
+    }
+
+    #[test]
+    fn tekken_chunks() {
+        let chunks = |text| split_chunks(PreTokenizer::Tekken, text);
+        assert_eq!(chunks("getName HTTPServer iPhone"), ["get", "Name", " HTTPServer", " i", "Phone"]);
+        assert_eq!(chunks("it's a//b 12"), ["it", "'s", " a", "//", "b", " ", "1", "2"]);
+        assert_eq!(chunks("x:\n\n    y  "), ["x", ":\n\n", "   ", " y", "  "]);
+        // Letters without case stay together.
+        assert_eq!(chunks("中文abc"), ["中文abc"]);
     }
 
     #[test]

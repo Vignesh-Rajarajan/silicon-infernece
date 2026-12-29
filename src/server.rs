@@ -12,6 +12,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::ControlFlow;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use crate::chat::{
 };
 use crate::generation::FinishReason;
 use crate::gguf::GgufFile;
+use crate::json_grammar::{Constraint, Grammar};
 use crate::metal::{AnyMetalModel, DraftFiles, Session, SpecOptions};
 use crate::mmap::MmapFile;
 use crate::model::ModelConfig;
@@ -29,6 +31,7 @@ use crate::sampler::Sampler;
 use crate::speculative::SpecStats;
 use crate::stream::{ChannelParser, StreamEvent};
 use crate::tokenizer::Tokenizer;
+use crate::tool_call::{Part, ToolCall, ToolCallParser};
 
 pub struct ServerConfig {
     pub host: String,
@@ -45,6 +48,8 @@ pub struct ServerConfig {
     pub default_rep_penalty: f32,
     pub default_seed: u64,
     pub spec: SpecOptions,
+    /// Conversations kept cached at once, each with its own KV cache.
+    pub cache_slots: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +72,10 @@ struct ChatCompletionRequest {
     #[serde(default)]
     repetition_penalty: Option<f32>,
     #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
     stream: Option<bool>,
@@ -76,6 +85,39 @@ struct ChatCompletionRequest {
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     chat_template_kwargs: Option<TemplateKwargs>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    response_format: Option<ResponseFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponseFormat {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    json_schema: Option<JsonSchema>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonSchema {
+    schema: serde_json::Value,
+}
+
+/// The grammar a `response_format` asks for; `None` for plain text.
+fn grammar_for(format: Option<&ResponseFormat>) -> Result<Option<Grammar>, String> {
+    let Some(format) = format else { return Ok(None) };
+    match format.kind.as_str() {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(Grammar::any_object())),
+        "json_schema" => {
+            let wrapper = format.json_schema.as_ref().ok_or("`response_format.json_schema.schema` is missing")?;
+            Grammar::from_schema(&wrapper.schema).map(Some)
+        }
+        other => Err(format!("unsupported `response_format` type `{other}`")),
+    }
 }
 
 impl ChatCompletionRequest {
@@ -93,16 +135,53 @@ struct TemplateKwargs {
 #[derive(Debug, Deserialize)]
 struct ApiMessage {
     role: String,
+    #[serde(default)]
     content: ApiContent,
     #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl ApiMessage {
+    fn into_chat(self) -> Result<ChatMessage, String> {
+        let mut m = ChatMessage::new(self.role, self.content.into_text()).with_reasoning(self.reasoning_content);
+        m.tool_calls = self.tool_calls.map(parse_arguments).transpose()?;
+        m.tool_call_id = self.tool_call_id;
+        m.name = self.name;
+        Ok(m)
+    }
+}
+
+/// OpenAI sends a past call's arguments as a JSON string; the templates want the object.
+fn parse_arguments(mut calls: Vec<serde_json::Value>) -> Result<serde_json::Value, String> {
+    for call in &mut calls {
+        let slot = match call.get_mut("function") {
+            Some(function) => function.get_mut("arguments"),
+            None => call.get_mut("arguments"),
+        };
+        let Some(arguments) = slot else { continue };
+        if let Some(text) = arguments.as_str() {
+            let text = if text.trim().is_empty() { "{}" } else { text };
+            *arguments = serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .filter(serde_json::Value::is_object)
+                .ok_or_else(|| "tool call `arguments` must be a JSON object".to_string())?;
+        }
+    }
+    Ok(calls.into())
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(untagged)]
 enum ApiContent {
     Text(String),
     Parts(Vec<ApiContentPart>),
+    #[default]
     Null,
 }
 
@@ -307,6 +386,7 @@ struct Reply<'a> {
     created: u64,
     reasoning: String,
     content: String,
+    tool_calls: Vec<serde_json::Value>,
 }
 
 impl<'a> Reply<'a> {
@@ -320,6 +400,7 @@ impl<'a> Reply<'a> {
             created,
             reasoning: String::new(),
             content: String::new(),
+            tool_calls: Vec::new(),
         }
     }
 
@@ -381,13 +462,48 @@ impl<'a> Reply<'a> {
         }
     }
 
+    fn tool_call(&mut self, call: ToolCall) {
+        if !self.is_open() {
+            return;
+        }
+        let index = self.tool_calls.len();
+        let mut entry = json!({
+            "id": format!("call_{}_{index}", self.id),
+            "type": "function",
+            "function": { "name": call.name, "arguments": call.arguments }
+        });
+        self.tool_calls.push(entry.clone());
+        if !self.stream {
+            return;
+        }
+        self.start();
+        if self.phase == Phase::Streaming {
+            entry["index"] = json!(index);
+            let chunk = self.chunk(json!({ "tool_calls": [entry] }), None).to_string();
+            self.send(&chunk);
+        }
+    }
+
+    fn part(&mut self, part: Part) {
+        match part {
+            Part::Reasoning(s) => self.event(StreamEvent::Reasoning(&s)),
+            Part::Answer(s) => self.event(StreamEvent::Answer(&s)),
+            Part::Call(call) => self.tool_call(call),
+        }
+    }
+
     fn finish(&mut self, finish: FinishReason, usage: Usage) {
         self.start();
         if !self.is_open() {
             return;
         }
+        // A reply cut off by the length limit says so, even if it made a call first.
+        let reason = match finish.api_str() {
+            "stop" if !self.tool_calls.is_empty() => "tool_calls",
+            reason => reason,
+        };
         if self.stream {
-            let mut last = self.chunk(json!({}), Some(finish.api_str()));
+            let mut last = self.chunk(json!({}), Some(reason));
             last["usage"] = json!(usage);
             self.send(&last.to_string());
             if self.phase == Phase::Streaming {
@@ -398,12 +514,18 @@ impl<'a> Reply<'a> {
             if !self.reasoning.is_empty() {
                 msg["reasoning_content"] = json!(self.reasoning);
             }
+            if !self.tool_calls.is_empty() {
+                if self.content.trim().is_empty() {
+                    msg["content"] = serde_json::Value::Null;
+                }
+                msg["tool_calls"] = json!(self.tool_calls);
+            }
             let body = json!({
                 "id": self.id,
                 "object": "chat.completion",
                 "created": self.created,
                 "model": self.model,
-                "choices": [{ "index": 0, "message": msg, "finish_reason": finish.api_str() }],
+                "choices": [{ "index": 0, "message": msg, "finish_reason": reason }],
                 "usage": usage
             })
             .to_string();
@@ -447,9 +569,15 @@ pub fn run_metal_server(
     let draft_path = srv_cfg.spec.draft_model.as_deref();
     let draft_files = draft_path.map(|p| DraftFiles::open(p, gguf).unwrap_or_else(|e| fail("draft", e)));
     let draft = draft_files.as_ref().map(|f| f.load().unwrap_or_else(|e| fail("draft", e)));
-    let mut session = Session::new(&model, draft.as_ref(), &srv_cfg.spec, srv_cfg.max_ctx)
-        .unwrap_or_else(|e| fail("session", e));
-    session.warm_up();
+    let mut slots: Vec<Slot> = (0..srv_cfg.cache_slots)
+        .map(|_| {
+            let session = Session::new(&model, draft.as_ref(), &srv_cfg.spec, srv_cfg.max_ctx)
+                .unwrap_or_else(|e| fail("session", e));
+            Slot { session, last_used: 0 }
+        })
+        .collect();
+    // The weights are shared, so one pass makes them resident for every slot.
+    slots[0].session.warm_up();
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let tmpl = ChatTemplate::from_gguf(gguf).ok();
@@ -465,8 +593,11 @@ pub fn run_metal_server(
         cfg.arch(),
         model.dev().name(),
         load_ms,
-        session.max_ctx(),
+        slots[0].session.max_ctx(),
     );
+    if slots.len() > 1 {
+        eprintln!("Caching up to {} conversations", slots.len());
+    }
     if let Some(path) = draft_path {
         eprintln!("Speculative decoding with draft {}", path.display());
     }
@@ -475,6 +606,8 @@ pub fn run_metal_server(
     eprintln!("  POST http://{addr}/v1/chat/completions");
 
     let mut req_counter = 0u64;
+    // Built by the first request that needs it.
+    let token_bytes = OnceLock::new();
 
     for incoming in listener.incoming() {
         let mut stream = match incoming {
@@ -527,7 +660,8 @@ pub fn run_metal_server(
                     &mut stream,
                     srv_cfg,
                     cfg,
-                    &mut session,
+                    &mut slots,
+                    &token_bytes,
                     tok,
                     tmpl.as_ref(),
                 );
@@ -553,7 +687,8 @@ fn handle_chat_completions(
     stream: &mut TcpStream,
     srv_cfg: &ServerConfig,
     cfg: &ModelConfig,
-    session: &mut Session,
+    slots: &mut [Slot],
+    token_bytes: &OnceLock<Arc<Vec<Vec<u8>>>>,
     tok: &Tokenizer,
     tmpl: Option<&ChatTemplate>,
 ) {
@@ -584,15 +719,42 @@ fn handle_chat_completions(
         return;
     }
 
+    let frequency_penalty = parsed.frequency_penalty.unwrap_or(0.0);
+    let presence_penalty = parsed.presence_penalty.unwrap_or(0.0);
+    if ![frequency_penalty, presence_penalty].iter().all(|p| (-2.0..=2.0).contains(p)) {
+        let err = api_error(
+            "`frequency_penalty` and `presence_penalty` must be between -2 and 2",
+            "invalid_request_error",
+        );
+        let _ = write_json_response(stream, 400, "Bad Request", &err);
+        return;
+    }
+
     let thinking = parsed.enable_thinking().or(srv_cfg.enable_thinking);
-    let chat_msgs: Vec<ChatMessage> = parsed
-        .messages
-        .into_iter()
-        .map(|m| ChatMessage::new(m.role, m.content.into_text()).with_reasoning(m.reasoning_content))
-        .collect();
+    let refuse = |stream: &mut TcpStream, message: &str| {
+        let _ = write_json_response(stream, 400, "Bad Request", &api_error(message, "invalid_request_error"));
+    };
+    let declared = match parsed.tool_choice.as_ref().map(|c| c.as_str()) {
+        None | Some(Some("auto")) => parsed.tools.filter(|t| !t.is_empty()),
+        Some(Some("none")) => None,
+        _ => return refuse(stream, "`tool_choice` supports only \"auto\" and \"none\""),
+    };
+    if declared.is_some() && !tmpl.is_some_and(ChatTemplate::supports_tools) {
+        return refuse(stream, "this model's chat template does not support tools");
+    }
+    let tools = declared.map(serde_json::Value::from);
+    let grammar = match grammar_for(parsed.response_format.as_ref()) {
+        Ok(Some(_)) if tools.is_some() => return refuse(stream, "`response_format` cannot be combined with `tools`"),
+        Ok(grammar) => grammar,
+        Err(e) => return refuse(stream, &e),
+    };
+    let chat_msgs: Vec<ChatMessage> = match parsed.messages.into_iter().map(ApiMessage::into_chat).collect() {
+        Ok(msgs) => msgs,
+        Err(e) => return refuse(stream, &e),
+    };
     let effort = parsed.reasoning_effort.as_ref().or(srv_cfg.default_effort.as_ref());
     let rendered = match tmpl {
-        Some(t) => match t.render_with(&chat_msgs, effort, thinking) {
+        Some(t) => match t.render_tools(&chat_msgs, effort, thinking, tools.as_ref()) {
             Ok(s) => s,
             Err(e) => {
                 let err = json!({
@@ -617,13 +779,14 @@ fn handle_chat_completions(
     };
 
     let prompt_ids = tok.encode_prompt(&rendered, !cfg.is_inkling());
-    if prompt_ids.is_empty() || prompt_ids.len() + 2 >= session.max_ctx() {
+    let max_ctx = slots[0].session.max_ctx();
+    if prompt_ids.is_empty() || prompt_ids.len() + 2 >= max_ctx {
         let err = json!({
             "error": {
                 "message": format!(
                     "Prompt length {} exceeds max_ctx ({})",
                     prompt_ids.len(),
-                    session.max_ctx()
+                    max_ctx
                 ),
                 "type": "invalid_request_error"
             }
@@ -637,7 +800,7 @@ fn handle_chat_completions(
         .max_completion_tokens
         .or(parsed.max_tokens)
         .unwrap_or(srv_cfg.default_max_tokens)
-        .min(session.max_ctx().saturating_sub(prompt_ids.len() + 1));
+        .min(max_ctx.saturating_sub(prompt_ids.len() + 1));
 
     let temp = parsed.temperature.unwrap_or(srv_cfg.default_temp);
     let rep_penalty = parsed
@@ -658,14 +821,41 @@ fn handle_chat_completions(
         )
     };
 
+    sampler.frequency_penalty = frequency_penalty;
+    sampler.presence_penalty = presence_penalty;
+    sampler.penalty_from = prompt_ids.len();
+
     let stop_strings = parsed.stop.map(StopParam::into_vec).unwrap_or_default();
     let stop = StopCriteria::default_for_tokenizer(tok, stop_strings);
+    if let Some(grammar) = grammar {
+        // The document follows the thinking; Inkling also wraps it in a tagged message.
+        let (start_after, end) = if cfg.is_inkling() {
+            (tok.token_id("<|content_text|>"), tok.token_id("<|end_message|>"))
+        } else {
+            (ends_in_open_think(&rendered).then(|| tok.token_id("</think>")).flatten(), None)
+        };
+        let enders = end.into_iter().chain(stop.stop_token_ids.iter().copied()).collect();
+        let bytes = Arc::clone(token_bytes.get_or_init(|| Arc::new(tok.text_token_bytes())));
+        sampler.constraint = Some(Constraint::new(grammar, bytes, enders, start_after));
+    }
     let do_stream = parsed.stream.unwrap_or(false);
     let model_name = parsed.model.unwrap_or_else(|| cfg.name().to_string());
     let completion_id = format!("chatcmpl-si-{req_id}");
     let created = unix_timestamp();
 
-    // Exact KV prefix reuse when the incoming prompt extends the cached tokens.
+    // Exact KV prefix reuse, from whichever cached conversation shares the most.
+    let candidates: Vec<SlotChoice> = slots
+        .iter()
+        .map(|s| SlotChoice {
+            reused: s.session.plan(&prompt_ids).reused(),
+            empty: s.session.pos() == 0,
+            last_used: s.last_used,
+        })
+        .collect();
+    let slot = choose_slot(&candidates);
+    slots[slot].last_used = req_id;
+    let slot_note = if slots.len() > 1 { format!(" | slot={slot}") } else { String::new() };
+    let session = &mut slots[slot].session;
     let plan = session.plan(&prompt_ids);
     session.apply(plan);
     let prefill_slice = &prompt_ids[plan.reused()..];
@@ -687,6 +877,8 @@ fn handle_chat_completions(
         ChannelParser::new()
     };
 
+    let mut calls = tools.map(ToolCallParser::new);
+
     let td0 = Instant::now();
     let (run, spec_stats) = session.generate(
         &mut sampler,
@@ -696,7 +888,11 @@ fn handle_chat_completions(
         &mut history,
         |ids| tok.decode(ids),
         |_, piece| {
-            reply.event(parser.push(piece));
+            let event = parser.push(piece);
+            match calls.as_mut() {
+                Some(calls) => calls.push(piece, event).into_iter().for_each(|p| reply.part(p)),
+                None => reply.event(event),
+            }
             if reply.is_open() {
                 ControlFlow::Continue(())
             } else {
@@ -707,6 +903,9 @@ fn handle_chat_completions(
     let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
     let completion_tokens = run.ids.len();
     let decode_fwds = run.forwards;
+    if let Some(calls) = calls.as_mut() {
+        calls.finish().into_iter().for_each(|p| reply.part(p));
+    }
 
     reply.finish(
         run.finish,
@@ -728,7 +927,7 @@ fn handle_chat_completions(
         0.0
     };
     eprintln!(
-        "[http] POST /v1/chat/completions | stream={} | prompt={} tok ({} new, {:.1} ms gpu / {:.1} tok/s, {:.1} ms wall) | gen={} tok ({:.2} tok/s){} | finish={}{}",
+        "[http] POST /v1/chat/completions | stream={} | prompt={} tok ({} new, {:.1} ms gpu / {:.1} tok/s, {:.1} ms wall) | gen={} tok ({:.2} tok/s){} | finish={}{}{slot_note}",
         do_stream,
         prompt_ids.len(),
         prefill_slice.len(),
@@ -741,6 +940,31 @@ fn handle_chat_completions(
         run.finish.as_str(),
         if run.finish == FinishReason::Cancelled { " [disconnected]" } else { "" },
     );
+}
+
+/// One cached conversation.
+struct Slot<'m, 'a> {
+    session: Session<'m, 'a>,
+    /// Request number of its latest use; 0 if never used.
+    last_used: u64,
+}
+
+/// What a slot offers the incoming prompt.
+struct SlotChoice {
+    reused: usize,
+    empty: bool,
+    last_used: u64,
+}
+
+/// The slot that reuses most of the prompt; if none reuses anything, an empty one, else the
+/// least recently used.
+fn choose_slot(slots: &[SlotChoice]) -> usize {
+    (0..slots.len())
+        .max_by_key(|&i| {
+            let s = &slots[i];
+            (s.reused, s.empty, std::cmp::Reverse(s.last_used))
+        })
+        .expect("at least one slot")
 }
 
 /// OpenAI-compatible server for a resident Gemma 4 `.litertlm` Core AI engine.
@@ -841,6 +1065,12 @@ fn handle_litertlm_chat(
     if parsed.messages.is_empty() {
         return Err(bad_request("`messages` must be a non-empty array"));
     }
+    if parsed.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+        return Err(bad_request("tools are not supported for this model"));
+    }
+    if parsed.response_format.as_ref().is_some_and(|f| f.kind != "text") {
+        return Err(bad_request("`response_format` is not supported for this model"));
+    }
     let thinking = parsed.enable_thinking();
     let (msgs, image_url) = split_image(parsed.messages)?;
     match image_url {
@@ -876,6 +1106,10 @@ fn handle_litertlm_chat(
             parsed.seed.unwrap_or(seed),
         )
     };
+    sampler.frequency_penalty = parsed.frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0);
+    sampler.presence_penalty = parsed.presence_penalty.unwrap_or(0.0).clamp(-2.0, 2.0);
+    // `generate`'s history starts with the prompt.
+    sampler.penalty_from = ids.len();
     let stop_strings = parsed.stop.map(StopParam::into_vec).unwrap_or_default();
     let mut stop = StopCriteria::default_for_tokenizer(&engine.tokenizer, stop_strings);
     stop.stop_token_ids
@@ -1136,6 +1370,17 @@ mod tests {
                 assert_eq!(phase == Phase::Disconnected, failed, "stream={stream} left={left}");
             }
         }
+    }
+
+    #[test]
+    fn a_prompt_goes_to_the_slot_that_reuses_most() {
+        let slot = |reused, empty, last_used| SlotChoice { reused, empty, last_used };
+        assert_eq!(choose_slot(&[slot(3, false, 9), slot(40, false, 1), slot(0, true, 0)]), 1);
+        // Nothing to reuse: an unused slot before overwriting a conversation.
+        assert_eq!(choose_slot(&[slot(0, false, 1), slot(0, true, 0)]), 1);
+        // All in use: the one used longest ago.
+        assert_eq!(choose_slot(&[slot(0, false, 5), slot(0, false, 2), slot(0, false, 8)]), 1);
+        assert_eq!(choose_slot(&[slot(0, false, 5)]), 0);
     }
 
     #[test]
